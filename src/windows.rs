@@ -26,15 +26,24 @@ use windows::core::{BOOL, Owned, PCWSTR, PWSTR, w};
 const INFORMATION_BUTTON: &str = "문서정보·결재선·수신자 지정";
 
 pub(super) fn open_document_information(window_handle: isize, process_id: u32) -> OpenResult {
+    let Some(document) = capture_foreground() else {
+        return OpenResult::Skipped;
+    };
+    if document.hwnd != window_handle || document.process_id != process_id {
+        return OpenResult::Skipped;
+    }
+    invoke_information(document)
+}
+
+pub(super) fn invoke_information(document: ForegroundDocument) -> OpenResult {
     // All COM interfaces below are released before uninitializing this thread's apartment.
     let Ok(()) = (unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }) else {
         return OpenResult::Skipped;
     };
     let _apartment = Apartment;
-    Automation::new(HWND(window_handle as _), process_id)
-        .map_or(OpenResult::Skipped, |automation| {
-            request_information(&automation)
-        })
+    Automation::new(document).map_or(OpenResult::Skipped, |automation| {
+        request_information(&automation)
+    })
 }
 
 struct Apartment;
@@ -49,12 +58,11 @@ struct Automation {
     client: IUIAutomation,
     button: IUIAutomationCondition,
     dialog: IUIAutomationCondition,
-    hwnd: HWND,
-    process_id: u32,
+    expected: ForegroundDocument,
 }
 
 impl Automation {
-    fn new(hwnd: HWND, process_id: u32) -> windows::core::Result<Self> {
+    fn new(expected: ForegroundDocument) -> windows::core::Result<Self> {
         unsafe {
             let client: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
@@ -70,18 +78,62 @@ impl Automation {
                 client,
                 button,
                 dialog,
-                hwnd,
-                process_id,
+                expected,
             })
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct ForegroundDocument {
-    hwnd: HWND,
-    focus: HWND,
+pub(super) struct ForegroundDocument {
+    hwnd: isize,
+    focus: isize,
     process_id: u32,
+}
+
+impl ForegroundDocument {
+    pub(super) fn is_handy(self) -> bool {
+        is_handy_process(self.process_id) == Some(true)
+    }
+}
+
+pub(super) fn capture_foreground() -> Option<ForegroundDocument> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid()
+            || !IsWindowVisible(hwnd).as_bool()
+            || !IsWindowEnabled(hwnd).as_bool()
+            || GetWindow(hwnd, GW_OWNER).is_ok()
+            || !has_class(hwnd, w!("XSViewBMSWndClass"))
+        {
+            return None;
+        }
+
+        let mut process_id = 0;
+        let thread = GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+        if thread == 0 {
+            return None;
+        }
+        let mut gui = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(thread, &mut gui).ok()?;
+        let menu_flags = GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE;
+        if gui.hwndActive != hwnd
+            || GetAncestor(gui.hwndFocus, GA_ROOT) != hwnd
+            || (gui.flags & menu_flags).0 != 0
+            || GetForegroundWindow() != hwnd
+            || !IsWindowEnabled(hwnd).as_bool()
+        {
+            return None;
+        }
+        Some(ForegroundDocument {
+            hwnd: hwnd.0 as isize,
+            focus: gui.hwndFocus.0 as isize,
+            process_id,
+        })
+    }
 }
 
 struct Target {
@@ -96,49 +148,15 @@ impl DocumentAutomation for Automation {
     type Invocation = IUIAutomationInvokePattern;
 
     fn foreground_document(&self) -> Option<ForegroundDocument> {
-        unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.is_invalid()
-                || hwnd != self.hwnd
-                || !IsWindowVisible(hwnd).as_bool()
-                || !IsWindowEnabled(hwnd).as_bool()
-                || GetWindow(hwnd, GW_OWNER).is_ok()
-                || !has_class(hwnd, w!("XSViewBMSWndClass"))
-            {
-                return None;
-            }
-
-            let mut process_id = 0;
-            let thread = GetWindowThreadProcessId(hwnd, Some(&mut process_id));
-            if thread == 0 || process_id != self.process_id || !is_handy_process(process_id)? {
-                return None;
-            }
-            let mut gui = GUITHREADINFO {
-                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-                ..Default::default()
-            };
-            GetGUIThreadInfo(thread, &mut gui).ok()?;
-            let menu_flags = GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE;
-            if gui.hwndActive != hwnd
-                || GetAncestor(gui.hwndFocus, GA_ROOT) != hwnd
-                || (gui.flags & menu_flags).0 != 0
-                || GetForegroundWindow() != hwnd
-                || !IsWindowEnabled(hwnd).as_bool()
-            {
-                return None;
-            }
-            Some(ForegroundDocument {
-                hwnd,
-                focus: gui.hwndFocus,
-                process_id,
-            })
-        }
+        let actual = capture_foreground()?;
+        (actual == self.expected && actual.is_handy()).then_some(actual)
     }
 
     fn resolve(&self, document: ForegroundDocument) -> Option<Target> {
         unsafe {
-            let root = self.client.ElementFromHandle(document.hwnd).ok()?;
-            if root.CurrentNativeWindowHandle().ok()? != document.hwnd
+            let hwnd = HWND(document.hwnd as _);
+            let root = self.client.ElementFromHandle(hwnd).ok()?;
+            if root.CurrentNativeWindowHandle().ok()? != hwnd
                 || root.CurrentProcessId().ok()? as u32 != document.process_id
                 || root.CurrentControlType().ok()? != UIA_WindowControlTypeId
                 || root.CurrentIsOffscreen().ok()?.as_bool()
@@ -156,7 +174,7 @@ impl DocumentAutomation for Automation {
             // The toolbar can be nested under a native child absent from the UIA document tree.
             // Enumerating the native toolbar class also avoids depending on control ID 2.
             let mut matches = Vec::new();
-            for handle in native_toolbars(document.hwnd) {
+            for handle in native_toolbars(hwnd) {
                 let toolbar = self.client.ElementFromHandle(handle).ok()?;
                 let buttons = toolbar.FindAll(TreeScope_Descendants, &self.button).ok()?;
                 for button_index in 0..buttons.Length().ok()? {

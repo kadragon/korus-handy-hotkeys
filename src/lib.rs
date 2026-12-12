@@ -1,5 +1,18 @@
 #[cfg(windows)]
+mod keyboard;
+#[cfg(any(windows, test))]
+mod shortcut;
+#[cfg(windows)]
 mod windows;
+
+#[cfg(windows)]
+pub use keyboard::run_direct_shortcuts;
+
+/// The verified HANDY command bound to the direct shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionId {
+    DocumentInformation,
+}
 
 /// The result of requesting the information dialog once.
 #[derive(Debug, PartialEq, Eq)]
