@@ -22,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GA_ROOT, GA_ROOTOWNER, GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
     GUITHREADINFO, GW_OWNER, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindow, GetWindowThreadProcessId, IsWindowVisible,
+    GetMenu, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
 };
 use windows::core::{BOOL, Owned, PCWSTR, PWSTR, w};
 
@@ -105,6 +105,10 @@ impl ForegroundDocument {
         is_handy_process(self.process_id) == Some(true)
     }
 
+    pub(crate) fn has_native_menu(self) -> bool {
+        has_native_menu(HWND(self.hwnd as _))
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(id: isize) -> Self {
         Self {
@@ -113,6 +117,10 @@ impl ForegroundDocument {
             process_id: 1,
         }
     }
+}
+
+pub(crate) fn has_native_menu(window: HWND) -> bool {
+    unsafe { !GetMenu(window).is_invalid() }
 }
 
 pub(super) fn capture_foreground() -> Option<ForegroundDocument> {

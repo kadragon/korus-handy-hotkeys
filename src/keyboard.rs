@@ -28,7 +28,7 @@ use windows::core::{Error, Owned, Result};
 struct HookState {
     held: [HeldShortcut; 26],
     escape: HeldShortcut,
-    alt: AltTap<ForegroundDocument>,
+    alt: AltTap<(ForegroundDocument, InputContext)>,
     shared: Arc<Mutex<Bindings>>,
     sender: SyncSender<Work>,
     tips_enabled: bool,
@@ -71,28 +71,37 @@ enum KeyRoute {
 }
 
 struct RequestStamp {
-    revision: usize,
-    input_context: usize,
+    context: InputContext,
     deadline: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InputContext {
+    revision: usize,
+    generation: usize,
 }
 
 impl RequestStamp {
     fn new(state: &Bindings, issued: Instant) -> Self {
         Self {
-            revision: state.revision,
-            input_context: state.input_context,
+            context: state.context(),
             deadline: issued + Duration::from_millis(750),
         }
     }
 
     fn valid(&self, state: &Bindings, now: Instant) -> bool {
-        state.revision == self.revision
-            && state.input_context == self.input_context
-            && now <= self.deadline
+        state.context() == self.context && now <= self.deadline
     }
 }
 
 impl Bindings {
+    fn context(&self) -> InputContext {
+        InputContext {
+            revision: self.revision,
+            generation: self.input_context,
+        }
+    }
+
     fn invalidate_context(&mut self) {
         self.input_context = self.input_context.wrapping_add(1);
         self.tips = None;
@@ -490,27 +499,36 @@ impl HookState {
         if down && self.alt.is_held(side) {
             return;
         }
-        let listening = self
+        let context = self
             .shared
             .lock()
-            .is_ok_and(|state| !state.action_pending && state.actions.iter().any(Option::is_some));
-        let eligible = listening
-            .then(capture_foreground)
-            .flatten()
-            .filter(|document| {
+            .ok()
+            .filter(|state| !state.action_pending && state.actions.iter().any(Option::is_some))
+            .map(|state| state.context());
+        let eligible = context.and_then(|context| {
+            let document = capture_foreground().filter(|document| {
                 document.is_handy() && !(0x01..0xff).any(|vk| !is_alt(vk) && key_down(vk))
-            });
+            })?;
+            if down
+                && !document.has_native_menu()
+                && (capture_foreground() != Some(document) || !mask_alt_menu())
+            {
+                return None;
+            }
+            Some((document, context))
+        });
         let cancel = down
             && self.shared.lock().is_ok_and(|state| {
                 state
                     .tips
                     .as_ref()
-                    .is_some_and(|session| Some(session.document) == eligible)
+                    .is_some_and(|session| Some((session.document, state.context())) == eligible)
             });
-        if let Some((document, cancel)) = self.alt.alternate(side, down, eligible, cancel)
+        if let Some(((document, context), cancel)) =
+            self.alt.alternate(side, down, eligible, cancel)
             && let Ok(mut state) = self.shared.lock()
             && !state.action_pending
-            && state.actions.iter().any(Option::is_some)
+            && state.context() == context
         {
             if cancel {
                 state.tips = None;
@@ -550,36 +568,47 @@ fn choose_work(
     alt_down: bool,
     foreground: impl FnOnce() -> Option<ForegroundDocument>,
 ) -> Option<KeyRoute> {
-    let listening = {
+    let issued = Instant::now();
+    let (stamp, busy, direct, displayed_tip) = {
         let mut state = shared.lock().ok()?;
-        if state.action_pending {
-            if state
+        let busy = state.action_pending;
+        let direct = state.actions[key.index()].filter(|_| plain && alt_down);
+        if busy
+            && state
                 .tips
                 .as_ref()
                 .is_some_and(|session| !session.selecting)
-            {
-                state.tips = None;
-            }
-            if !plain || !alt_down || state.actions[key.index()].is_none() {
-                return None;
-            }
+        {
+            state.tips = None;
         }
-        state.tips.is_some() || plain && alt_down && state.actions[key.index()].is_some()
+        if state.tips.is_none() && direct.is_none() {
+            return None;
+        }
+        let displayed_tip = state
+            .tips
+            .as_ref()
+            .filter(|tip| tip.visible)
+            .map(|tip| tip.id);
+        (
+            RequestStamp::new(&state, issued),
+            busy,
+            direct,
+            displayed_tip,
+        )
     };
-    if !listening {
-        return None;
-    }
     let document = foreground();
     let mut current = shared.lock().ok()?;
-    let direct = current.actions[key.index()].filter(|_| plain && alt_down);
-    if current.action_pending {
+    if !stamp.valid(&current, Instant::now()) {
+        return None;
+    }
+    if busy || current.action_pending {
         return (direct.is_some() && document.is_some()).then_some(KeyRoute::Suppress);
     }
-    let stamp = RequestStamp::new(&current, Instant::now());
     if let Some(tip) = current.tips.as_mut()
         && Some(tip.document) == document
         && plain
         && tip.visible
+        && Some(tip.id) == displayed_tip
         && tip.fresh()
         && tip
             .layout
@@ -703,6 +732,28 @@ mod tests {
             choose_work(&pending, information, true, true, focused),
             Some(KeyRoute::Suppress)
         ));
+        assert!(matches!(
+            choose_work(&pending, information, true, true, || {
+                pending.lock().unwrap().action_pending = false;
+                Some(document)
+            }),
+            Some(KeyRoute::Suppress)
+        ));
+        assert!(choose_work(&scene(false), print, true, false, focused).is_none());
+        let session_not_yet_shown = scene(false);
+        assert!(
+            choose_work(&session_not_yet_shown, print, true, false, || {
+                session_not_yet_shown
+                    .lock()
+                    .unwrap()
+                    .tips
+                    .as_mut()
+                    .unwrap()
+                    .visible = true;
+                Some(document)
+            })
+            .is_none()
+        );
     }
 
     #[test]
@@ -718,6 +769,37 @@ mod tests {
     }
 
     #[test]
+    fn foreground_lookup_cannot_adopt_a_new_context_or_mapping() {
+        let original = Mapping::default();
+        let shared = Mutex::new(Bindings {
+            actions: original.active(),
+            ..Default::default()
+        });
+        let document = ForegroundDocument::fixture(1);
+        let key = AltLetter::DEFAULT;
+        assert!(
+            choose_work(&shared, key, true, true, || {
+                let mut state = shared.lock().unwrap();
+                state.invalidate_context();
+                state.invalidate_context();
+                Some(document)
+            })
+            .is_none()
+        );
+        assert!(
+            choose_work(&shared, key, true, true, || {
+                let mut state = shared.lock().unwrap();
+                let replacement =
+                    Mapping::parse("[actions.recall]\nkey = 'Alt+I'\nenabled = true").unwrap();
+                state.actions = replacement.active();
+                state.revision += 1;
+                Some(document)
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
     fn mouse_use_cancels_the_alt_tap_and_visible_tips() {
         let (sender, _) = sync_channel(1);
         let mut hook = HookState {
@@ -729,9 +811,10 @@ mod tests {
             tips_enabled: true,
         };
         let doc = ForegroundDocument::fixture(1);
+        let context = hook.shared.lock().unwrap().context();
         for message in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEHWHEEL] {
             assert!(is_mouse_use(message));
-            hook.alt.alternate(0, true, Some(doc), false);
+            hook.alt.alternate(0, true, Some((doc, context)), false);
             hook.shared.lock().unwrap().tips = Some(TipSession {
                 id: 1,
                 document: doc,
@@ -741,7 +824,11 @@ mod tests {
                 checked_at: Instant::now(),
             });
             hook.cancel_for_mouse();
-            assert!(hook.alt.alternate(0, false, Some(doc), false).is_none());
+            assert!(
+                hook.alt
+                    .alternate(0, false, Some((doc, context)), false)
+                    .is_none()
+            );
             assert!(hook.shared.lock().unwrap().tips.is_none());
         }
     }

@@ -267,10 +267,13 @@ mod tests {
     #[test]
     #[ignore = "uses visible synthetic windows; run on a private desktop"]
     fn renders_and_dismisses_a_native_two_key_overlay() {
+        use crate::windows::has_native_menu;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-            IsWindow, IsWindowVisible, WINDOW_EX_STYLE,
+            AppendMenuW, CreateMenu, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW,
+            GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible, MF_STRING, SetMenu,
+            WINDOW_EX_STYLE,
         };
+        use windows::core::Owned;
         let _dpi = DpiContext::enter().unwrap();
         let owner = unsafe {
             CreateWindowExW(
@@ -294,6 +297,14 @@ mod tests {
             placement: RECT::default(),
             monitor: RECT::default(),
         };
+        let menu = unsafe { Owned::new(CreateMenu().unwrap()) };
+        assert!(!has_native_menu(owner.window));
+        unsafe {
+            AppendMenuW(*menu, MF_STRING, 1, w!("Synthetic menu")).unwrap();
+            SetMenu(owner.window, Some(*menu)).unwrap();
+        }
+        assert!(has_native_menu(owner.window));
+        unsafe { SetMenu(owner.window, None).unwrap() };
         let focus = unsafe { GetForegroundWindow() };
         let mut overlay = TipWindows::default();
         overlay
