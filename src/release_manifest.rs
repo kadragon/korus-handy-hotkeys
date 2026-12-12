@@ -12,6 +12,19 @@ pub const MAX_MANIFEST_BYTES: usize = 8 * 1024;
 pub const MAX_INSTALLER_BYTES: u64 = 64 * 1024 * 1024;
 const PLATFORM: &str = "windows-x86_64";
 
+pub fn trusted_release_key() -> Result<Option<VerifyingKey>, Box<dyn Error>> {
+    let Some(value) = option_env!("KORUS_UPDATE_PUBLIC_KEY") else {
+        return Ok(None);
+    };
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(value, &mut bytes)?;
+    let key = VerifyingKey::from_bytes(&bytes)?;
+    if key.is_weak() {
+        return Err("Invalid trusted release key".into());
+    }
+    Ok(Some(key))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseManifest {

@@ -3,6 +3,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !include LogicLib.nsh
+!include FileFunc.nsh
 
 !ifndef APP_ID
 !define APP_ID "KorusHandyHotkeys"
@@ -11,6 +12,7 @@ SetCompressor /SOLID lzma
 !define APP_EXE "korus-handy-hotkeys.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+Var UpdateFromVersion
 
 Name "${APP_NAME}"
 OutFile "${PACKAGE}"
@@ -39,10 +41,61 @@ UninstPage instfiles
   ${EndIf}
 !macroend
 
+Function WaitForHelper
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} "$0" "/WAITHELPER" $1
+  ${If} ${Errors}
+    ClearErrors
+    Return
+  ${EndIf}
+  ${GetOptions} "$0" "/FROMVERSION=" $UpdateFromVersion
+  ${If} ${Errors}
+    Goto wait_failed
+  ${EndIf}
+  System::Call 'kernel32::GetStdHandle(i -10) p.r2'
+  ${If} $2 == 0
+  ${OrIf} $2 == -1
+    Goto wait_failed
+  ${EndIf}
+  System::Call 'kernel32::WaitForSingleObject(p r2, i 30000) i.r3'
+  ${If} $3 != 0
+    Goto wait_failed
+  ${EndIf}
+  System::Call 'kernel32::GetExitCodeProcess(p r2, *i .r4) i.r3'
+  System::Call 'kernel32::CloseHandle(p r2)'
+  ${If} $3 == 0
+  ${OrIf} $4 != 0
+    Goto wait_failed
+  ${EndIf}
+  System::Call 'user32::GetSystemMetrics(i 8192) i.r3'
+  ${If} $3 == 0
+    Return
+  ${EndIf}
+wait_failed:
+  MessageBox MB_ICONEXCLAMATION "The tray helper did not stop. Try again after it exits." /SD IDOK
+  SetErrorLevel 2
+  Abort
+FunctionEnd
+
 Section "Install"
   SetShellVarContext current
   SetRegView 64
+  Call WaitForHelper
   !insertmacro RequireStopped
+  ${If} $UpdateFromVersion != ""
+    ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+    ReadRegStr $1 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+    ${If} $0 != $UpdateFromVersion
+    ${OrIf} $1 != $INSTDIR
+      MessageBox MB_ICONEXCLAMATION "The installed version or location changed. Run the update again from the tray." /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+    IfFileExists "$INSTDIR\${APP_EXE}" +3
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
   ClearErrors
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
