@@ -20,7 +20,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GA_ROOT, GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
+    EnumChildWindows, GA_ROOT, GA_ROOTOWNER, GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
     GUITHREADINFO, GW_OWNER, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
     GetWindow, GetWindowThreadProcessId, IsWindowVisible,
 };
@@ -151,6 +151,14 @@ pub(super) fn capture_foreground() -> Option<ForegroundDocument> {
             focus: gui.hwndFocus.0 as isize,
             process_id,
         })
+    }
+}
+
+pub(crate) fn belongs_to_foreground(window: HWND) -> bool {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let owner = GetAncestor(foreground, GA_ROOTOWNER);
+        !owner.is_invalid() && GetAncestor(window, GA_ROOTOWNER) == owner
     }
 }
 

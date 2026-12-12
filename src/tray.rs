@@ -1,4 +1,6 @@
-use crate::{ActionId, config::Mapping, keyboard, settings, tips::TipWindows};
+use crate::{
+    ActionId, config::Mapping, keyboard, settings, tips::TipWindows, windows::belongs_to_foreground,
+};
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -166,18 +168,21 @@ impl Drop for FocusHook {
 
 unsafe extern "system" fn focus_changed(
     _: HWINEVENTHOOK,
-    _: u32,
-    _: HWND,
+    event: u32,
+    window: HWND,
     _: i32,
     _: i32,
     _: u32,
     _: u32,
 ) {
+    if event != EVENT_SYSTEM_FOREGROUND && !belongs_to_foreground(window) {
+        return;
+    }
     TRAY.with(|slot| {
         if let Ok(mut state) = slot.try_borrow_mut()
             && let Some(tray) = state.as_mut()
         {
-            tray.keyboard.cancel_tips();
+            tray.keyboard.invalidate_context();
             tray.tips.clear();
         }
     });

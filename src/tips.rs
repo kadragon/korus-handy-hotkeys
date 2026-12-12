@@ -103,8 +103,12 @@ impl Badge {
                 w!("STATIC"),
                 &HSTRING::from(String::from(tip.key)),
                 WS_POPUP | WS_BORDER | CENTERED_TEXT,
-                tip.bounds.left,
-                tip.bounds.top,
+                tip.bounds
+                    .left
+                    .clamp(monitor.rcMonitor.left, monitor.rcMonitor.right - 1),
+                tip.bounds
+                    .top
+                    .clamp(monitor.rcMonitor.top, monitor.rcMonitor.bottom - 1),
                 1,
                 1,
                 Some(owner),

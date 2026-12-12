@@ -19,7 +19,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
     LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SetWindowsHookExW, WH_KEYBOARD_LL, WM_QUIT,
+    PostThreadMessageW, SetWindowsHookExW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 use windows::core::{Error, Owned, Result};
 
@@ -36,6 +38,7 @@ struct HookState {
 struct Bindings {
     actions: [Option<ActionId>; 26],
     revision: usize,
+    input_context: usize,
     last_tip: usize,
     tips: Option<TipSession>,
     action_pending: bool,
@@ -52,14 +55,48 @@ struct TipSession {
 
 impl TipSession {
     fn fresh(&self) -> bool {
-        self.checked_at.elapsed() <= Duration::from_millis(550)
+        self.checked_at.elapsed() <= Duration::from_secs(1)
     }
 }
 
 enum Work {
-    Direct(ActionId, ForegroundDocument, usize),
+    Direct(ActionId, ForegroundDocument, RequestStamp),
     Discover(usize, ForegroundDocument),
-    Select(usize, AltLetter),
+    Select(usize, AltLetter, RequestStamp),
+}
+
+enum KeyRoute {
+    Invoke(Work),
+    Suppress,
+}
+
+struct RequestStamp {
+    revision: usize,
+    input_context: usize,
+    deadline: Instant,
+}
+
+impl RequestStamp {
+    fn new(state: &Bindings, issued: Instant) -> Self {
+        Self {
+            revision: state.revision,
+            input_context: state.input_context,
+            deadline: issued + Duration::from_millis(750),
+        }
+    }
+
+    fn valid(&self, state: &Bindings, now: Instant) -> bool {
+        state.revision == self.revision
+            && state.input_context == self.input_context
+            && now <= self.deadline
+    }
+}
+
+impl Bindings {
+    fn invalidate_context(&mut self) {
+        self.input_context = self.input_context.wrapping_add(1);
+        self.tips = None;
+    }
 }
 
 thread_local! {
@@ -80,6 +117,7 @@ pub fn run_direct_shortcuts() -> Result<()> {
 
 struct Hook {
     _hook: Owned<HHOOK>,
+    _mouse_hook: Option<Owned<HHOOK>>,
 }
 
 impl Drop for Hook {
@@ -137,46 +175,41 @@ impl KeyboardListener {
     }
 
     pub(crate) fn sync_tips(&self, owner: HWND, windows: &mut TipWindows) {
-        let layout = self.shared.lock().ok().and_then(|mut state| {
+        let presentation = self.shared.lock().ok().and_then(|state| {
             let session = state.tips.as_ref()?;
-            if capture_foreground() != Some(session.document)
-                || (session.layout.is_some() && !session.fresh())
-            {
-                state.tips = None;
-                return None;
-            }
-            session.layout.clone().map(|layout| (session.id, layout))
+            let layout = session.layout.clone()?;
+            Some((session.id, session.document, session.fresh(), layout))
         });
-        let id = layout.as_ref().map(|&(id, _)| id);
-        let displayed = windows.sync(owner, layout).is_ok();
-        if let Some(id) = id {
-            let acknowledged = self.shared.lock().is_ok_and(|mut state| {
-                if let Some(session) = state.tips.as_mut().filter(|session| session.id == id)
-                    && !session.selecting
-                    && displayed
-                    && capture_foreground() == Some(session.document)
-                {
-                    session.visible = true;
-                    return true;
-                }
-                if state
-                    .tips
-                    .as_ref()
-                    .is_some_and(|session| session.id == id && !session.selecting)
-                {
-                    state.tips = None;
-                }
-                false
-            });
-            if !acknowledged {
-                windows.clear();
+        let Some((id, document, fresh, layout)) = presentation else {
+            windows.clear();
+            return;
+        };
+        let ready = fresh
+            && capture_foreground() == Some(document)
+            && windows.sync(owner, Some((id, layout))).is_ok()
+            && capture_foreground() == Some(document);
+        let acknowledged = self.shared.lock().is_ok_and(|mut state| {
+            let Some(session) = state.tips.as_mut().filter(|session| session.id == id) else {
+                return false;
+            };
+            if session.selecting {
+                return false;
             }
+            if !ready {
+                state.tips = None;
+                return false;
+            }
+            session.visible = true;
+            true
+        });
+        if !acknowledged {
+            windows.clear();
         }
     }
 
-    pub(crate) fn cancel_tips(&self) {
+    pub(crate) fn invalidate_context(&self) {
         if let Ok(mut state) = self.shared.lock() {
-            state.tips = None;
+            state.invalidate_context();
         }
     }
 }
@@ -203,6 +236,18 @@ fn install(shared: Arc<Mutex<Bindings>>, tips_enabled: bool) -> Result<Hook> {
             0,
         )?)
     };
+    let mouse_hook = if tips_enabled {
+        Some(unsafe {
+            Owned::new(SetWindowsHookExW(
+                WH_MOUSE_LL,
+                Some(mouse_event),
+                Some(HINSTANCE(module.0)),
+                0,
+            )?)
+        })
+    } else {
+        None
+    };
     std::thread::spawn(move || worker(&worker_binding, receiver));
     HOOK_STATE.set(Some(HookState {
         held: std::array::from_fn(|_| HeldShortcut::default()),
@@ -212,7 +257,10 @@ fn install(shared: Arc<Mutex<Bindings>>, tips_enabled: bool) -> Result<Hook> {
         sender,
         tips_enabled,
     }));
-    Ok(Hook { _hook: hook })
+    Ok(Hook {
+        _hook: hook,
+        _mouse_hook: mouse_hook,
+    })
 }
 
 fn worker(shared: &Mutex<Bindings>, receiver: Receiver<Work>) {
@@ -223,12 +271,12 @@ fn worker(shared: &Mutex<Bindings>, receiver: Receiver<Work>) {
             None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match request {
-            Ok(Work::Direct(action, document, issued)) => {
+            Ok(Work::Direct(action, document, stamp)) => {
                 presentation = None;
                 invoke_action(document, action, &|| {
                     shared
                         .lock()
-                        .is_ok_and(|current| current.revision == issued)
+                        .is_ok_and(|current| stamp.valid(&current, Instant::now()))
                 });
                 finish_action(shared, None);
             }
@@ -246,17 +294,18 @@ fn worker(shared: &Mutex<Bindings>, receiver: Receiver<Work>) {
                     clear_tip(shared, id);
                 }
             }
-            Ok(Work::Select(id, key)) => {
+            Ok(Work::Select(id, key, stamp)) => {
                 if let Some((_, targets)) = presentation.take().filter(|(shown, _)| *shown == id)
                     && tip_actions(shared, id)
                         .is_some_and(|actions| targets.still_current(&actions))
                 {
                     targets.invoke(key, &|| {
                         shared.lock().is_ok_and(|state| {
-                            state
-                                .tips
-                                .as_ref()
-                                .is_some_and(|tip| tip.id == id && tip.selecting)
+                            stamp.valid(&state, Instant::now())
+                                && state
+                                    .tips
+                                    .as_ref()
+                                    .is_some_and(|tip| tip.id == id && tip.selecting)
                         })
                     });
                 }
@@ -339,7 +388,43 @@ unsafe extern "system" fn keyboard_event(code: i32, word: WPARAM, pointer: LPARA
     unsafe { CallNextHookEx(None, code, word, pointer) }
 }
 
+unsafe extern "system" fn mouse_event(code: i32, word: WPARAM, pointer: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && is_mouse_use(word.0 as u32) {
+        HOOK_STATE.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut()
+                && let Some(state) = state.as_mut()
+            {
+                state.cancel_for_mouse();
+            }
+        });
+    }
+    unsafe { CallNextHookEx(None, code, word, pointer) }
+}
+
+fn is_mouse_use(message: u32) -> bool {
+    matches!(
+        message,
+        WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+            | WM_XBUTTONDOWN
+            | WM_XBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+    )
+}
+
 impl HookState {
+    fn cancel_for_mouse(&mut self) {
+        self.alt.interrupt();
+        if let Ok(mut current) = self.shared.lock() {
+            current.invalidate_context();
+        }
+    }
+
     fn handle(&mut self, event: &KBDLLHOOKSTRUCT) -> bool {
         if event.flags.contains(LLKHF_INJECTED) {
             return false;
@@ -365,27 +450,30 @@ impl HookState {
                     })
                 })
                 .flatten();
-            return held.update(down, plain, work, |work| {
+            return held.update(down, plain, work, |route| {
+                let KeyRoute::Invoke(work) = route else {
+                    let _ = mask_alt_menu();
+                    return true;
+                };
                 let tip = match work {
-                    Work::Select(id, _) => Some(id),
+                    Work::Select(id, _, _) => Some(id),
                     _ => None,
                 };
                 let queued = (!alt_down || mask_alt_menu()) && self.sender.try_send(work).is_ok();
                 if !queued {
                     finish_action(&self.shared, tip);
                 }
-                queued || tip.is_none()
+                true
             });
         }
         if vk == u32::from(VK_ESCAPE.0) {
+            let focused = (down && plain && !alt_down)
+                .then(capture_foreground)
+                .flatten();
             let cancel = down
                 && self.shared.lock().is_ok_and(|mut state| {
                     state.tips.take().is_some_and(|session| {
-                        plain
-                            && !alt_down
-                            && session.visible
-                            && session.fresh()
-                            && capture_foreground() == Some(session.document)
+                        session.visible && session.fresh() && focused == Some(session.document)
                     })
                 });
             return self
@@ -402,27 +490,26 @@ impl HookState {
         if down && self.alt.is_held(side) {
             return;
         }
-        let (eligible, cancel) = self.shared.lock().ok().map_or((None, false), |state| {
-            let eligible = state
-                .actions
-                .iter()
-                .any(Option::is_some)
-                .then(capture_foreground)
-                .flatten()
-                .filter(|document| document.is_handy());
-            let cancel = down
-                && state
+        let listening = self
+            .shared
+            .lock()
+            .is_ok_and(|state| !state.action_pending && state.actions.iter().any(Option::is_some));
+        let eligible = listening
+            .then(capture_foreground)
+            .flatten()
+            .filter(|document| {
+                document.is_handy() && !(0x01..0xff).any(|vk| !is_alt(vk) && key_down(vk))
+            });
+        let cancel = down
+            && self.shared.lock().is_ok_and(|state| {
+                state
                     .tips
                     .as_ref()
-                    .is_some_and(|session| Some(session.document) == eligible);
-            (eligible, cancel)
-        });
-        let eligible = eligible.filter(|_| {
-            let solitary = !(0x08..0xff).any(|vk| !is_alt(vk) && key_down(vk));
-            solitary && (!down || mask_alt_menu())
-        });
+                    .is_some_and(|session| Some(session.document) == eligible)
+            });
         if let Some((document, cancel)) = self.alt.alternate(side, down, eligible, cancel)
             && let Ok(mut state) = self.shared.lock()
+            && !state.action_pending
             && state.actions.iter().any(Option::is_some)
         {
             if cancel {
@@ -462,16 +549,33 @@ fn choose_work(
     plain: bool,
     alt_down: bool,
     foreground: impl FnOnce() -> Option<ForegroundDocument>,
-) -> Option<Work> {
-    let mut current = shared.lock().ok()?;
-    if current.action_pending {
-        return None;
-    }
-    let direct = current.actions[key.index()].filter(|_| plain && alt_down);
-    if direct.is_none() && current.tips.is_none() {
+) -> Option<KeyRoute> {
+    let listening = {
+        let mut state = shared.lock().ok()?;
+        if state.action_pending {
+            if state
+                .tips
+                .as_ref()
+                .is_some_and(|session| !session.selecting)
+            {
+                state.tips = None;
+            }
+            if !plain || !alt_down || state.actions[key.index()].is_none() {
+                return None;
+            }
+        }
+        state.tips.is_some() || plain && alt_down && state.actions[key.index()].is_some()
+    };
+    if !listening {
         return None;
     }
     let document = foreground();
+    let mut current = shared.lock().ok()?;
+    let direct = current.actions[key.index()].filter(|_| plain && alt_down);
+    if current.action_pending {
+        return (direct.is_some() && document.is_some()).then_some(KeyRoute::Suppress);
+    }
+    let stamp = RequestStamp::new(&current, Instant::now());
     if let Some(tip) = current.tips.as_mut()
         && Some(tip.document) == document
         && plain
@@ -487,12 +591,12 @@ fn choose_work(
         tip.selecting = true;
         let id = tip.id;
         current.action_pending = true;
-        return Some(Work::Select(id, key));
+        return Some(KeyRoute::Invoke(Work::Select(id, key, stamp)));
     }
     current.tips = None;
-    let work = Work::Direct(direct?, document?, current.revision);
+    let work = Work::Direct(direct?, document?, stamp);
     current.action_pending = true;
-    Some(work)
+    Some(KeyRoute::Invoke(work))
 }
 
 fn letter_for_event(event: &KBDLLHOOKSTRUCT) -> Option<AltLetter> {
@@ -568,11 +672,11 @@ mod tests {
 
         let shared = scene(true);
         assert!(matches!(choose_work(&shared, print, true, false, focused),
-            Some(Work::Select(9, key)) if key == print));
+            Some(KeyRoute::Invoke(Work::Select(9, key, _))) if key == print));
         assert!(choose_work(&shared, print, true, false, focused).is_none());
         assert!(
             matches!(choose_work(&scene(true), information, true, true, focused),
-            Some(Work::Select(9, key)) if key == information)
+            Some(KeyRoute::Invoke(Work::Select(9, key, _))) if key == information)
         );
         assert!(matches!(
             choose_work(
@@ -585,8 +689,61 @@ mod tests {
                 true,
                 focused
             ),
-            Some(Work::Direct(ActionId::DocumentInformation, _, _))
+            Some(KeyRoute::Invoke(Work::Direct(
+                ActionId::DocumentInformation,
+                _,
+                _
+            )))
         ));
+        let pending = scene(false);
+        pending.lock().unwrap().action_pending = true;
+        assert!(choose_work(&pending, information, true, false, focused).is_none());
+        assert!(pending.lock().unwrap().tips.is_none());
+        assert!(matches!(
+            choose_work(&pending, information, true, true, focused),
+            Some(KeyRoute::Suppress)
+        ));
+    }
+
+    #[test]
+    fn queued_input_expires_and_does_not_survive_leaving_and_returning() {
+        let mut state = Bindings::default();
+        let issued = Instant::now();
+        let stamp = RequestStamp::new(&state, issued);
+        assert!(stamp.valid(&state, issued));
+        assert!(!stamp.valid(&state, issued + Duration::from_secs(1)));
+        state.invalidate_context();
+        state.invalidate_context();
+        assert!(!stamp.valid(&state, issued));
+    }
+
+    #[test]
+    fn mouse_use_cancels_the_alt_tap_and_visible_tips() {
+        let (sender, _) = sync_channel(1);
+        let mut hook = HookState {
+            held: std::array::from_fn(|_| HeldShortcut::default()),
+            escape: HeldShortcut::default(),
+            alt: AltTap::default(),
+            shared: Arc::new(Mutex::new(Bindings::default())),
+            sender,
+            tips_enabled: true,
+        };
+        let doc = ForegroundDocument::fixture(1);
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEHWHEEL] {
+            assert!(is_mouse_use(message));
+            hook.alt.alternate(0, true, Some(doc), false);
+            hook.shared.lock().unwrap().tips = Some(TipSession {
+                id: 1,
+                document: doc,
+                layout: None,
+                visible: true,
+                selecting: false,
+                checked_at: Instant::now(),
+            });
+            hook.cancel_for_mouse();
+            assert!(hook.alt.alternate(0, false, Some(doc), false).is_none());
+            assert!(hook.shared.lock().unwrap().tips.is_none());
+        }
     }
 
     #[test]
