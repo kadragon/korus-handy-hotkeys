@@ -3,28 +3,34 @@ use crate::config::AltLetter;
 use crate::shortcut::{HeldShortcut, physical_action};
 use crate::windows::{ForegroundDocument, capture_foreground, invoke_information};
 use std::cell::RefCell;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, SetWindowsHookExW,
-    WH_KEYBOARD_LL,
+    LLKHF_ALTDOWN, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, SetWindowsHookExW, WH_KEYBOARD_LL, WM_QUIT,
 };
 use windows::core::{Error, Owned, Result};
 
 struct HookState {
     held: HeldShortcut,
-    binding: Option<AltLetter>,
     held_binding: Option<AltLetter>,
-    revision: Arc<AtomicUsize>,
+    shared: Arc<Mutex<Binding>>,
     sender: SyncSender<(ActionId, ForegroundDocument, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct Binding {
+    key: Option<AltLetter>,
+    revision: usize,
 }
 
 thread_local! {
@@ -33,26 +39,86 @@ thread_local! {
 
 /// Listens for the verified physical Alt+I chord on the current Windows desktop.
 pub fn run_direct_shortcuts() -> Result<()> {
-    let _listener = install(Some(AltLetter::DEFAULT))?;
+    let _listener = install(Arc::new(Mutex::new(Binding {
+        key: Some(AltLetter::DEFAULT),
+        revision: 0,
+    })))?;
     message_loop()
 }
 
-pub(crate) struct KeyboardListener {
+struct Hook {
     _hook: Owned<HHOOK>,
 }
 
-impl Drop for KeyboardListener {
+impl Drop for Hook {
     fn drop(&mut self) {
-        if let Some(state) = HOOK_STATE.take() {
-            state.revision.fetch_add(1, Ordering::SeqCst);
+        HOOK_STATE.set(None);
+    }
+}
+
+pub(crate) struct KeyboardListener {
+    shared: Arc<Mutex<Binding>>,
+    thread: Option<JoinHandle<()>>,
+    thread_id: u32,
+}
+
+impl KeyboardListener {
+    pub(crate) fn start() -> Result<Self> {
+        let shared = Arc::new(Mutex::new(Binding {
+            key: None,
+            revision: 0,
+        }));
+        let hook_binding = Arc::clone(&shared);
+        let (started, ready) = sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("handy-keyboard".into())
+            .spawn(move || {
+                let hook = install(hook_binding);
+                match hook {
+                    Ok(_hook) => {
+                        // PeekMessage creates the queue before another thread can post WM_QUIT.
+                        let mut message = MSG::default();
+                        let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
+                        if started.send(Ok(unsafe { GetCurrentThreadId() })).is_ok() {
+                            let _ = message_loop();
+                        }
+                    }
+                    Err(error) => {
+                        let _ = started.send(Err(error));
+                    }
+                }
+            })?;
+        let thread_id = ready.recv().map_err(|_| Error::empty())??;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+            thread_id,
+        })
+    }
+
+    pub(crate) fn set_binding(&self, binding: Option<AltLetter>) {
+        if let Ok(mut current) = self.shared.lock()
+            && current.key != binding
+        {
+            current.key = binding;
+            current.revision = current.revision.wrapping_add(1);
         }
     }
 }
 
-pub(crate) fn install(binding: Option<AltLetter>) -> Result<KeyboardListener> {
+impl Drop for KeyboardListener {
+    fn drop(&mut self) {
+        self.set_binding(None);
+        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn install(shared: Arc<Mutex<Binding>>) -> Result<Hook> {
     let (sender, receiver) = sync_channel(0);
-    let revision = Arc::new(AtomicUsize::new(0));
-    let worker_revision = Arc::clone(&revision);
+    let worker_binding = Arc::clone(&shared);
     let module = unsafe { GetModuleHandleW(None)? };
     let hook = unsafe {
         Owned::new(SetWindowsHookExW(
@@ -67,7 +133,9 @@ pub(crate) fn install(binding: Option<AltLetter>) -> Result<KeyboardListener> {
             match action {
                 ActionId::DocumentInformation => {
                     invoke_information(document, &|| {
-                        worker_revision.load(Ordering::SeqCst) == issued
+                        worker_binding.try_lock().is_ok_and(|current| {
+                            current.key.is_some() && current.revision == issued
+                        })
                     });
                 }
             }
@@ -75,24 +143,11 @@ pub(crate) fn install(binding: Option<AltLetter>) -> Result<KeyboardListener> {
     });
     HOOK_STATE.set(Some(HookState {
         held: HeldShortcut::default(),
-        binding,
         held_binding: None,
-        revision,
+        shared,
         sender,
     }));
-    Ok(KeyboardListener { _hook: hook })
-}
-
-pub(crate) fn set_binding(binding: Option<AltLetter>) {
-    HOOK_STATE.with(|slot| {
-        if let Ok(mut state) = slot.try_borrow_mut()
-            && let Some(state) = state.as_mut()
-            && state.binding != binding
-        {
-            state.binding = binding;
-            state.revision.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    Ok(Hook { _hook: hook })
 }
 
 pub(crate) fn message_loop() -> Result<()> {
@@ -115,7 +170,10 @@ unsafe extern "system" fn keyboard_event(code: i32, word: WPARAM, pointer: LPARA
         let consumed = HOOK_STATE.with(|slot| {
             slot.try_borrow_mut().is_ok_and(|mut state| {
                 state.as_mut().is_some_and(|state| {
-                    let binding = state.held_binding.or(state.binding);
+                    let configured = state.shared.try_lock().ok().map(|current| *current);
+                    let binding = state
+                        .held_binding
+                        .or(configured.and_then(|current| current.key));
                     let Some(action) = action_for_event(event, binding) else {
                         return false;
                     };
@@ -131,9 +189,10 @@ unsafe extern "system" fn keyboard_event(code: i32, word: WPARAM, pointer: LPARA
                             if !document.is_handy() || capture_foreground() != Some(document) {
                                 return false;
                             }
-                            if mask_alt_menu() {
-                                let revision = state.revision.load(Ordering::SeqCst);
-                                let _ = state.sender.try_send((action, document, revision));
+                            if mask_alt_menu()
+                                && let Some(current) = configured
+                            {
+                                let _ = state.sender.try_send((action, document, current.revision));
                             }
                             true
                         })

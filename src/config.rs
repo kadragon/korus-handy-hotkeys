@@ -38,10 +38,15 @@ impl From<AltLetter> for String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Mapping {
     pub(crate) document_information: AltLetter,
+    #[serde(default = "enabled_by_default")]
     pub(crate) enabled: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
 }
 
 impl Default for Mapping {
@@ -87,6 +92,7 @@ mod tests {
         let mut mapping = Mapping::default();
         mapping.apply("document_information = 'Alt+K'").unwrap();
         for invalid in [
+            "",
             "document_information = 'Alt+Tab'",
             "document_information = 'Alt+F4'",
             "document_information = 'Alt+K'\ndocument_information = 'Alt+I'",

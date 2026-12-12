@@ -1,5 +1,5 @@
 use crate::{config::Mapping, keyboard};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -11,11 +11,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
-    IDI_APPLICATION, LoadIconW, MB_ICONERROR, MB_OK, MESSAGEBOX_STYLE, MF_CHECKED, MF_STRING,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    GetLastActivePopup, IDI_APPLICATION, LoadIconW, MB_ICONERROR, MB_OK, MESSAGEBOX_STYLE,
+    MF_CHECKED, MF_GRAYED, MF_STRING, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{Error, HSTRING, Owned, PCWSTR, Result, w};
 use winreg::{
@@ -37,14 +37,19 @@ const RUN_VALUE: &str = "KorusHandyHotkeys";
 
 thread_local! {
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static RECREATE_ICON: Cell<bool> = const { Cell::new(false) };
+    static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Tray {
     icon: NOTIFYICONDATAW,
-    taskbar_created: u32,
+    keyboard: keyboard::KeyboardListener,
+    icon_present: bool,
     config_file: PathBuf,
     last_read: Option<String>,
     mapping: Mapping,
+    has_valid_mapping: bool,
     paused: bool,
     config_error: bool,
 }
@@ -101,10 +106,7 @@ pub fn run_tray() -> Result<()> {
     };
     let mut tray = Tray::new(hwnd, config_file)?;
     tray.reload();
-    let listener = keyboard::install(tray.mapping.active(tray.paused))?;
-    if !unsafe { Shell_NotifyIconW(NIM_ADD, &tray.icon) }.as_bool() {
-        return Err(Error::from_thread());
-    }
+    tray.register_icon();
     if unsafe { SetTimer(Some(hwnd), CONFIG_TIMER, 1_000, None) } == 0 {
         let error = Error::from_thread();
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &tray.icon) };
@@ -112,8 +114,9 @@ pub fn run_tray() -> Result<()> {
     }
     TRAY.set(Some(tray));
     let result = keyboard::message_loop();
-    drop(listener);
-    if let Some(tray) = TRAY.take() {
+    if let Some(tray) = TRAY.take()
+        && tray.icon_present
+    {
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &tray.icon) };
     }
     let _ = unsafe { DestroyWindow(hwnd) };
@@ -152,12 +155,15 @@ impl Tray {
         {
             *dst = src;
         }
+        TASKBAR_CREATED.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
         Ok(Self {
             icon,
-            taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+            keyboard: keyboard::KeyboardListener::start()?,
+            icon_present: false,
             config_file,
             last_read: None,
             mapping: Mapping::default(),
+            has_valid_mapping: false,
             paused: false,
             config_error: false,
         })
@@ -167,8 +173,9 @@ impl Tray {
         match fs::read_to_string(&self.config_file) {
             Ok(text) if self.last_read.as_ref() != Some(&text) => {
                 self.config_error = self.mapping.apply(&text).is_err();
+                self.has_valid_mapping |= !self.config_error;
                 self.last_read = Some(text);
-                keyboard::set_binding(self.mapping.active(self.paused));
+                self.update_binding();
             }
             Ok(_) => {}
             Err(_) => {
@@ -178,86 +185,103 @@ impl Tray {
         }
     }
 
-    fn show_menu(&mut self) -> Result<()> {
-        self.reload();
-        let sign_in = has_login_entry()?;
-        let menu = unsafe { Owned::new(CreatePopupMenu()?) };
-        unsafe {
-            AppendMenuW(
-                *menu,
-                MF_STRING,
-                PAUSE,
-                if self.paused {
-                    w!("Resume")
-                } else {
-                    w!("Pause")
-                },
-            )?;
-            AppendMenuW(*menu, MF_STRING, SHORTCUTS, w!("Current shortcuts"))?;
-            let flags = if sign_in {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            AppendMenuW(*menu, flags, SIGN_IN, w!("Launch at sign-in"))?;
-            AppendMenuW(*menu, MF_STRING, ABOUT, w!("About"))?;
-            AppendMenuW(*menu, MF_STRING, EXIT, w!("Exit"))?;
-        }
-        let hwnd = self.icon.hWnd;
-        let mut point = POINT::default();
-        unsafe { GetCursorPos(&mut point)? };
-        let _ = unsafe { SetForegroundWindow(hwnd) };
-        let selected = unsafe {
-            TrackPopupMenu(
-                *menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                point.x,
-                point.y,
-                None,
-                hwnd,
-                None,
-            )
-            .0 as usize
-        };
-        unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0))? };
-        match selected {
-            PAUSE => {
-                self.paused = !self.paused;
-                keyboard::set_binding(self.mapping.active(self.paused));
-            }
-            SHORTCUTS => {
-                let binding = self.mapping.active(self.paused).map(String::from);
-                let status =
-                    binding
-                        .as_deref()
-                        .unwrap_or(if self.paused { "Paused" } else { "Disabled" });
-                let note = if self.config_error {
-                    "\nInvalid configuration. The last valid mapping is retained."
-                } else {
-                    ""
-                };
-                self.message(
-                    &format!(
-                        "Document information  {status}{note}\n\n{}",
-                        self.config_file.display()
-                    ),
-                    MB_OK,
-                );
-            }
-            SIGN_IN => set_login_entry(!sign_in)?,
-            ABOUT => self.message(
-                concat!("KORUS Handy Hotkeys ", env!("CARGO_PKG_VERSION")),
-                MB_OK,
-            ),
-            EXIT => unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))? },
-            _ => {}
-        }
-        Ok(())
+    fn active_binding(&self) -> Option<crate::config::AltLetter> {
+        self.mapping
+            .active(self.paused || !self.icon_present || !self.has_valid_mapping)
     }
 
-    fn message(&self, text: &str, style: MESSAGEBOX_STYLE) {
-        unsafe { MessageBoxW(Some(self.icon.hWnd), &HSTRING::from(text), TITLE, style) };
+    fn update_binding(&self) {
+        self.keyboard.set_binding(self.active_binding());
     }
+
+    fn register_icon(&mut self) {
+        self.icon_present = unsafe { Shell_NotifyIconW(NIM_ADD, &self.icon) }.as_bool();
+        self.update_binding();
+    }
+
+    fn shortcut_text(&self) -> String {
+        let binding = self.active_binding().map(String::from);
+        let status = binding
+            .as_deref()
+            .unwrap_or(if self.paused { "Paused" } else { "Disabled" });
+        let note = if self.config_error {
+            "\nInvalid configuration. The last valid mapping is retained."
+        } else {
+            ""
+        };
+        format!(
+            "Document information  {status}{note}\n\n{}",
+            self.config_file.display()
+        )
+    }
+}
+
+fn show_menu(hwnd: HWND) -> Result<()> {
+    let paused = TRAY.with_borrow(|slot| slot.as_ref().is_some_and(|tray| tray.paused));
+    let sign_in = has_login_entry().ok();
+    let menu = unsafe { Owned::new(CreatePopupMenu()?) };
+    unsafe {
+        AppendMenuW(
+            *menu,
+            MF_STRING,
+            PAUSE,
+            if paused { w!("Resume") } else { w!("Pause") },
+        )?;
+        AppendMenuW(*menu, MF_STRING, SHORTCUTS, w!("Current shortcuts"))?;
+        let flags = match sign_in {
+            Some(true) => MF_STRING | MF_CHECKED,
+            Some(false) => MF_STRING,
+            None => MF_STRING | MF_GRAYED,
+        };
+        AppendMenuW(*menu, flags, SIGN_IN, w!("Launch at sign-in"))?;
+        AppendMenuW(*menu, MF_STRING, ABOUT, w!("About"))?;
+        AppendMenuW(*menu, MF_STRING, EXIT, w!("Exit"))?;
+    }
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point)? };
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+    let selected = unsafe {
+        TrackPopupMenu(
+            *menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            None,
+            hwnd,
+            None,
+        )
+        .0 as usize
+    };
+    unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0))? };
+    match selected {
+        PAUSE => {
+            TRAY.with_borrow_mut(|slot| {
+                if let Some(tray) = slot {
+                    tray.paused = !tray.paused;
+                    tray.update_binding();
+                }
+            });
+        }
+        SHORTCUTS => {
+            let text = TRAY.with_borrow(|slot| slot.as_ref().map(Tray::shortcut_text));
+            if let Some(text) = text {
+                message(hwnd, &text, MB_OK);
+            }
+        }
+        SIGN_IN if let Some(sign_in) = sign_in => set_login_entry(!sign_in)?,
+        ABOUT => message(
+            hwnd,
+            concat!("KORUS Handy Hotkeys ", env!("CARGO_PKG_VERSION")),
+            MB_OK,
+        ),
+        EXIT => unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))? },
+        _ => {}
+    }
+    Ok(())
+}
+
+fn message(hwnd: HWND, text: &str, style: MESSAGEBOX_STYLE) {
+    unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), TITLE, style) };
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, word: WPARAM, long: LPARAM) -> LRESULT {
@@ -265,29 +289,39 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, word: WPARAM, long: 
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
     }
-    TRAY.with(|slot| {
-        if let Ok(mut tray) = slot.try_borrow_mut()
-            && let Some(tray) = tray.as_mut()
-        {
-            if msg == WM_TIMER && word.0 == CONFIG_TIMER {
-                tray.reload();
-                return LRESULT(0);
+    if msg != 0 && msg == TASKBAR_CREATED.get() {
+        RECREATE_ICON.set(true);
+        return LRESULT(0);
+    }
+    if msg == ICON_MESSAGE && matches!(long.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU)
+    {
+        if MENU_OPEN.replace(true) {
+            let popup = unsafe { GetLastActivePopup(hwnd) };
+            if popup != hwnd && !popup.is_invalid() {
+                let _ = unsafe { SetForegroundWindow(popup) };
             }
-            if msg == tray.taskbar_created && tray.taskbar_created != 0 {
-                let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &tray.icon) };
-                return LRESULT(0);
+        } else {
+            if let Err(error) = show_menu(hwnd) {
+                message(hwnd, &error.to_string(), MB_ICONERROR);
             }
-            if msg == ICON_MESSAGE
-                && matches!(long.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU)
-            {
-                if let Err(error) = tray.show_menu() {
-                    tray.message(&error.to_string(), MB_ICONERROR);
-                }
-                return LRESULT(0);
-            }
+            MENU_OPEN.set(false);
         }
-        unsafe { DefWindowProcW(hwnd, msg, word, long) }
-    })
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && word.0 == CONFIG_TIMER {
+        TRAY.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut()
+                && let Some(tray) = state.as_mut()
+            {
+                tray.reload();
+                if RECREATE_ICON.replace(false) || !tray.icon_present {
+                    tray.register_icon();
+                }
+            }
+        });
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, word, long) }
 }
 
 fn has_login_entry() -> io::Result<bool> {
