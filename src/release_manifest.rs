@@ -62,7 +62,7 @@ impl ReleaseManifest {
 
     pub fn verify_installer(&self, installer: impl Read) -> Result<(), Box<dyn Error>> {
         let (bytes, sha256) = digest(installer, self.installer_bytes)?;
-        if bytes != self.installer_bytes || sha256 != self.sha256 {
+        if bytes != self.installer_bytes || !sha256.eq_ignore_ascii_case(&self.sha256) {
             return Err(
                 "Installer size or SHA-256 digest did not match the signed manifest".into(),
             );

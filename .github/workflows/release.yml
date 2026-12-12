@@ -19,7 +19,7 @@ jobs:
       - name: Verify tag and build x64 binaries
         run: |
           $target = 'x86_64-pc-windows-msvc'
-          rustup toolchain install stable --profile minimal --target $target
+          rustup toolchain install stable --profile minimal --target $target --component rustfmt --component clippy
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $metadata = cargo +stable metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -28,6 +28,12 @@ jobs:
             throw 'The tag must match the stable version in Cargo.toml.'
           }
           "HANDY_VERSION=$version" >> $env:GITHUB_ENV
+          cargo +stable fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable clippy --locked --target $target --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --locked --target $target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable build --release --locked --target $target --bin korus-handy-hotkeys --example release_metadata
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build the installer with pinned NSIS

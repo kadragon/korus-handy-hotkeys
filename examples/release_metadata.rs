@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     hex::decode_to_slice(public_key, &mut public)?;
     let key = SigningKey::from_bytes(&secret);
     if key.verifying_key().to_bytes() != public {
-        return Err("The signing key does not match the public key embedded in the release".into());
+        return Err("The signing key does not match the configured release public key".into());
     }
 
     let package = Path::new(&path);
