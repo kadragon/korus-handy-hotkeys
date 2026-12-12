@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
@@ -195,7 +196,8 @@ impl Tray {
     }
 
     fn register_icon(&mut self) {
-        self.icon_present = unsafe { Shell_NotifyIconW(NIM_ADD, &self.icon) }.as_bool();
+        self.icon_present = unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.icon) }.as_bool()
+            || unsafe { Shell_NotifyIconW(NIM_ADD, &self.icon) }.as_bool();
         self.update_binding();
     }
 
