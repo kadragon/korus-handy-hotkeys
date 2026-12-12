@@ -8,6 +8,8 @@ mod settings;
 #[cfg(any(windows, test))]
 mod shortcut;
 #[cfg(windows)]
+mod tips;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod windows;

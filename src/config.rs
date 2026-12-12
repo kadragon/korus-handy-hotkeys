@@ -14,6 +14,11 @@ pub(crate) struct AltLetter(u8);
 impl AltLetter {
     pub(crate) const DEFAULT: Self = Self(b'I');
 
+    #[cfg(windows)]
+    pub(crate) fn from_index(index: usize) -> Self {
+        Self(b'A' + index as u8)
+    }
+
     pub(crate) fn index(self) -> usize {
         usize::from(self.0 - b'A')
     }

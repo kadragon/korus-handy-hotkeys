@@ -1,8 +1,10 @@
 use super::{ActionId, Button, DocumentAutomation, OpenResult, request_action, unique_button};
+use crate::config::AltLetter;
+use crate::tips::{DpiContext, Tip};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -10,16 +12,17 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
-    IUIAutomationInvokePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
-    UIA_ControlTypePropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_NamePropertyId,
-    UIA_WindowControlTypeId,
+    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
+    IUIAutomationElement, IUIAutomationInvokePattern, TreeScope_Descendants,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+    UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_NamePropertyId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GA_ROOT, GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
+    EnumChildWindows, GA_ROOT, GA_ROOTOWNER, GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
     GUITHREADINFO, GW_OWNER, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindow, GetWindowThreadProcessId, IsWindowVisible,
+    GetMenu, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
 };
 use windows::core::{BOOL, Owned, PCWSTR, PWSTR, w};
 
@@ -62,6 +65,7 @@ struct Automation<'a> {
     dialog: IUIAutomationCondition,
     expected: ForegroundDocument,
     active: &'a dyn Fn() -> bool,
+    pinned: Option<&'a AnchoredTarget>,
 }
 
 impl<'a> Automation<'a> {
@@ -83,6 +87,7 @@ impl<'a> Automation<'a> {
                 dialog,
                 expected,
                 active,
+                pinned: None,
             })
         }
     }
@@ -99,6 +104,23 @@ impl ForegroundDocument {
     pub(super) fn is_handy(self) -> bool {
         is_handy_process(self.process_id) == Some(true)
     }
+
+    pub(crate) fn has_native_menu(self) -> bool {
+        has_native_menu(HWND(self.hwnd as _))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(id: isize) -> Self {
+        Self {
+            hwnd: id,
+            focus: id,
+            process_id: 1,
+        }
+    }
+}
+
+pub(crate) fn has_native_menu(window: HWND) -> bool {
+    unsafe { !GetMenu(window).is_invalid() }
 }
 
 pub(super) fn capture_foreground() -> Option<ForegroundDocument> {
@@ -140,23 +162,216 @@ pub(super) fn capture_foreground() -> Option<ForegroundDocument> {
     }
 }
 
+pub(crate) fn belongs_to_foreground(window: HWND) -> bool {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let owner = GetAncestor(foreground, GA_ROOTOWNER);
+        !owner.is_invalid() && GetAncestor(window, GA_ROOTOWNER) == owner
+    }
+}
+
 struct Target {
     root: IUIAutomationElement,
     toolbar: IUIAutomationElement,
     button: IUIAutomationElement,
 }
 
-impl DocumentAutomation for Automation<'_> {
-    type Window = ForegroundDocument;
-    type Target = Target;
-    type Invocation = IUIAutomationInvokePattern;
+struct AnchoredTarget {
+    tip: Tip,
+    action: ActionId,
+    target: Target,
+}
 
-    fn foreground_document(&self) -> Option<ForegroundDocument> {
-        let actual = capture_foreground()?;
-        (actual == self.expected && actual.is_handy() && (self.active)()).then_some(actual)
+struct NativeToolbar {
+    handle: HWND,
+    bounds: RECT,
+    visible: bool,
+    enabled: bool,
+    buttons: Vec<(IUIAutomationElement, ButtonState)>,
+}
+
+#[derive(PartialEq)]
+struct ButtonState {
+    bounds: RECT,
+    visible: bool,
+    enabled: bool,
+}
+
+pub(crate) struct TipTargets {
+    automation: Automation<'static>,
+    toolbars: Vec<NativeToolbar>,
+    cache: IUIAutomationCacheRequest,
+    targets: Vec<AnchoredTarget>,
+    _apartment: Apartment,
+}
+
+impl TipTargets {
+    pub(crate) fn discover(
+        document: ForegroundDocument,
+        actions: &[Option<ActionId>; 26],
+    ) -> Option<Self> {
+        let _dpi = DpiContext::enter().ok()?;
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()? };
+        let apartment = Apartment;
+        let automation = Automation::new(document, &|| true).ok()?;
+        automation.foreground_document()?;
+        let root = automation.root(document)?;
+        let cache = unsafe { automation.client.CreateCacheRequest().ok()? };
+        for property in [
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
+        ] {
+            unsafe { cache.AddProperty(property).ok()? };
+        }
+        let toolbars = automation.toolbar_snapshot(document, &cache)?;
+        let targets = automation.anchors(&root, &toolbars, document, actions);
+        automation.foreground_document()?;
+        (!targets.is_empty()).then_some(Self {
+            automation,
+            toolbars,
+            cache,
+            targets,
+            _apartment: apartment,
+        })
     }
 
-    fn resolve(&self, document: ForegroundDocument, action: ActionId) -> Option<Target> {
+    pub(crate) fn tips(&self) -> impl Iterator<Item = Tip> + '_ {
+        self.targets.iter().map(|target| target.tip)
+    }
+
+    pub(crate) fn still_current(&self, actions: &[Option<ActionId>; 26]) -> bool {
+        let Ok(_dpi) = DpiContext::enter() else {
+            return false;
+        };
+        let automation = &self.automation;
+        let Some(document) = automation.foreground_document() else {
+            return false;
+        };
+        let Some(root) = automation.root(document) else {
+            return false;
+        };
+        let Some(toolbars) = automation.toolbar_snapshot(document, &self.cache) else {
+            return false;
+        };
+        if !automation.same_toolbars(&self.toolbars, &toolbars) {
+            return false;
+        }
+        let current = automation.anchors(&root, &toolbars, document, actions);
+        self.targets.len() == current.len()
+            && self.targets.iter().zip(current).all(|(old, current)| {
+                old.tip == current.tip && automation.same_target(&old.target, &current.target)
+            })
+            && automation.foreground_document() == Some(document)
+    }
+
+    pub(crate) fn invoke(&self, key: AltLetter, active: &dyn Fn() -> bool) -> OpenResult {
+        let Ok(_dpi) = DpiContext::enter() else {
+            return OpenResult::Skipped;
+        };
+        let Some(target) = self.targets.iter().find(|target| target.tip.key == key) else {
+            return OpenResult::Skipped;
+        };
+        let Ok(mut automation) = Automation::new(self.automation.expected, active) else {
+            return OpenResult::Skipped;
+        };
+        automation.pinned = Some(target);
+        request_action(&automation, target.action)
+    }
+}
+
+impl Automation<'_> {
+    fn toolbar_snapshot(
+        &self,
+        document: ForegroundDocument,
+        cache: &IUIAutomationCacheRequest,
+    ) -> Option<Vec<NativeToolbar>> {
+        native_toolbars(HWND(document.hwnd as _))
+            .into_iter()
+            .map(|handle| unsafe {
+                let mut bounds = RECT::default();
+                windows::Win32::UI::WindowsAndMessaging::GetWindowRect(handle, &mut bounds).ok()?;
+                let toolbar = self.client.ElementFromHandle(handle).ok()?;
+                let buttons = toolbar
+                    .FindAllBuildCache(TreeScope_Descendants, &self.button_type, cache)
+                    .ok()?;
+                let buttons = (0..buttons.Length().ok()?)
+                    .map(|index| {
+                        let button = buttons.GetElement(index).ok()?;
+                        let state = ButtonState {
+                            bounds: button.CachedBoundingRectangle().ok()?,
+                            enabled: button.CachedIsEnabled().ok()?.as_bool(),
+                            visible: !button.CachedIsOffscreen().ok()?.as_bool(),
+                        };
+                        Some((button, state))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(NativeToolbar {
+                    handle,
+                    bounds,
+                    visible: IsWindowVisible(handle).as_bool(),
+                    enabled: IsWindowEnabled(handle).as_bool(),
+                    buttons,
+                })
+            })
+            .collect()
+    }
+
+    fn same_toolbars(&self, previous: &[NativeToolbar], current: &[NativeToolbar]) -> bool {
+        previous.len() == current.len()
+            && previous.iter().zip(current).all(|(old, new)| {
+                old.handle == new.handle
+                    && old.bounds == new.bounds
+                    && old.enabled == new.enabled
+                    && old.visible == new.visible
+                    && old.buttons.len() == new.buttons.len()
+                    && old.buttons.iter().zip(&new.buttons).all(
+                        |((left, left_state), (right, right_state))| {
+                            left_state == right_state
+                                && unsafe {
+                                    self.client
+                                        .CompareElements(left, right)
+                                        .is_ok_and(|same| same.as_bool())
+                                }
+                        },
+                    )
+            })
+    }
+
+    fn anchors(
+        &self,
+        root: &IUIAutomationElement,
+        toolbars: &[NativeToolbar],
+        document: ForegroundDocument,
+        actions: &[Option<ActionId>; 26],
+    ) -> Vec<AnchoredTarget> {
+        actions
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(index, action)| {
+                let action = action?;
+                let target = self.resolve_in(
+                    root,
+                    toolbars.iter().map(|bar| bar.handle),
+                    document,
+                    action,
+                )?;
+                self.prepare_invocation(&target)?;
+                let bounds = target.bounds()?;
+                Some(AnchoredTarget {
+                    tip: Tip {
+                        key: AltLetter::from_index(index),
+                        bounds,
+                    },
+                    action,
+                    target,
+                })
+            })
+            .collect()
+    }
+
+    fn root(&self, document: ForegroundDocument) -> Option<IUIAutomationElement> {
         unsafe {
             let hwnd = HWND(document.hwnd as _);
             let root = self.client.ElementFromHandle(hwnd).ok()?;
@@ -174,7 +389,79 @@ impl DocumentAutomation for Automation<'_> {
             {
                 return None;
             }
+            Some(root)
+        }
+    }
+}
 
+impl Target {
+    fn bounds(&self) -> Option<RECT> {
+        let bounds = unsafe { self.button.CurrentBoundingRectangle().ok()? };
+        (bounds.left < bounds.right && bounds.top < bounds.bottom).then_some(bounds)
+    }
+}
+
+impl DocumentAutomation for Automation<'_> {
+    type Window = ForegroundDocument;
+    type Target = Target;
+    type Invocation = IUIAutomationInvokePattern;
+
+    fn foreground_document(&self) -> Option<ForegroundDocument> {
+        let actual = capture_foreground()?;
+        (actual == self.expected && actual.is_handy() && (self.active)()).then_some(actual)
+    }
+
+    fn resolve(&self, document: ForegroundDocument, action: ActionId) -> Option<Target> {
+        let root = self.root(document)?;
+        let target = self.resolve_in(
+            &root,
+            native_toolbars(HWND(document.hwnd as _)),
+            document,
+            action,
+        )?;
+        if let Some(pinned) = self.pinned
+            && (!self.same_target(&pinned.target, &target) || target.bounds()? != pinned.tip.bounds)
+        {
+            return None;
+        }
+        Some(target)
+    }
+
+    fn prepare_invocation(&self, target: &Target) -> Option<IUIAutomationInvokePattern> {
+        unsafe { target.button.GetCurrentPatternAs(UIA_InvokePatternId).ok() }
+    }
+
+    fn same_target(&self, first: &Target, current: &Target) -> bool {
+        [
+            (&first.root, &current.root),
+            (&first.toolbar, &current.toolbar),
+            (&first.button, &current.button),
+        ]
+        .into_iter()
+        .all(|(left, right)| unsafe {
+            self.client
+                .CompareElements(left, right)
+                .is_ok_and(|same| same.as_bool())
+        })
+    }
+
+    fn invoke(&self, invocation: IUIAutomationInvokePattern) -> OpenResult {
+        match unsafe { invocation.Invoke() } {
+            Ok(()) => OpenResult::Invoked,
+            Err(_) => OpenResult::Uncertain,
+        }
+    }
+}
+
+impl Automation<'_> {
+    fn resolve_in(
+        &self,
+        root: &IUIAutomationElement,
+        toolbars: impl IntoIterator<Item = HWND>,
+        document: ForegroundDocument,
+        action: ActionId,
+    ) -> Option<Target> {
+        unsafe {
             // The toolbar can be nested under a native child absent from the UIA document tree.
             // Enumerating the native toolbar class also avoids depending on control ID 2.
             let mut name = self
@@ -193,7 +480,7 @@ impl DocumentAutomation for Automation<'_> {
                 .CreateAndCondition(&self.button_type, &name)
                 .ok()?;
             let mut matches = Vec::new();
-            for handle in native_toolbars(hwnd) {
+            for handle in toolbars {
                 let toolbar = self.client.ElementFromHandle(handle).ok()?;
                 let buttons = toolbar.FindAll(TreeScope_Descendants, &condition).ok()?;
                 for button_index in 0..buttons.Length().ok()? {
@@ -219,31 +506,6 @@ impl DocumentAutomation for Automation<'_> {
                 }
             }
             unique_button(matches)
-        }
-    }
-
-    fn prepare_invocation(&self, target: &Target) -> Option<IUIAutomationInvokePattern> {
-        unsafe { target.button.GetCurrentPatternAs(UIA_InvokePatternId).ok() }
-    }
-
-    fn same_target(&self, first: &Target, current: &Target) -> bool {
-        [
-            (&first.root, &current.root),
-            (&first.toolbar, &current.toolbar),
-            (&first.button, &current.button),
-        ]
-        .into_iter()
-        .all(|(left, right)| unsafe {
-            self.client
-                .CompareElements(left, right)
-                .is_ok_and(|same| same.as_bool())
-        })
-    }
-
-    fn invoke(&self, invocation: IUIAutomationInvokePattern) -> OpenResult {
-        match unsafe { invocation.Invoke() } {
-            Ok(()) => OpenResult::Invoked,
-            Err(_) => OpenResult::Uncertain,
         }
     }
 }
