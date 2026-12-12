@@ -1,0 +1,147 @@
+Unicode true
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+
+!include LogicLib.nsh
+
+!ifndef APP_ID
+!define APP_ID "KorusHandyHotkeys"
+!endif
+!define APP_NAME "KORUS Handy Hotkeys"
+!define APP_EXE "korus-handy-hotkeys.exe"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
+!define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+
+Name "${APP_NAME}"
+OutFile "${PACKAGE}"
+InstallDir "$LOCALAPPDATA\Programs\${APP_ID}"
+ShowInstDetails show
+ShowUninstDetails show
+
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "${APP_NAME}"
+VIAddVersionKey "FileDescription" "${APP_NAME} installer"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "ProductVersion" "${VERSION}"
+VIAddVersionKey "LegalCopyright" "KORUS Handy Hotkeys contributors"
+
+Page instfiles
+UninstPage uninstConfirm
+UninstPage instfiles
+
+!macro RequireStopped
+  CreateDirectory "$LOCALAPPDATA\${APP_ID}"
+  System::Call 'kernel32::CreateFileW(w "$LOCALAPPDATA\${APP_ID}\instance.lock", i 0xC0000000, i 0, p 0, i 4, i 0x80, p 0) p.r9'
+  ${If} $9 == -1
+      MessageBox MB_ICONEXCLAMATION "Exit ${APP_NAME} from the tray and try again." /SD IDOK
+      SetErrorLevel 2
+      Abort
+  ${EndIf}
+!macroend
+
+Section "Install"
+  SetShellVarContext current
+  SetRegView 64
+  !insertmacro RequireStopped
+  ClearErrors
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  IfErrors failed
+  File "/oname=${APP_EXE}" "${INPUT_EXE}"
+  IfErrors failed
+  SetOutPath "$INSTDIR"
+  IfErrors failed
+  ReadRegStr $4 HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+  StrCpy $2 ""
+  StrCpy $5 ""
+  ClearErrors
+  GetTempFileName $0 "$INSTDIR"
+  IfErrors failed
+  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\${APP_EXE}", w r0, i 0) i.r1'
+  StrCmp $1 0 replace_failed
+  IfFileExists "$INSTDIR\${APP_EXE}" 0 replace
+  GetTempFileName $2 "$INSTDIR"
+  IfErrors replace_failed
+  System::Call 'kernel32::CopyFileW(w "$INSTDIR\${APP_EXE}", w r2, i 0) i.r1'
+  StrCmp $1 0 replace_failed
+replace:
+  GetTempFileName $5 "$INSTDIR"
+  IfErrors replace_failed
+  WriteUninstaller "$5"
+  IfErrors replace_failed
+  System::Call 'kernel32::MoveFileExW(w r0, w "$INSTDIR\${APP_EXE}", i 9) i.r1'
+  StrCmp $1 0 replace_failed
+  System::Call 'kernel32::MoveFileExW(w r5, w "$INSTDIR\Uninstall.exe", i 9) i.r1'
+  StrCmp $1 0 rollback
+  CreateShortcut "$SMPROGRAMS\${APP_ID}.lnk" "$INSTDIR\${APP_EXE}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+  IfErrors rollback
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
+  IfErrors rollback
+  ${If} $2 != ""
+    Delete "$2"
+  ${EndIf}
+  Goto installed
+rollback:
+  Delete "$5"
+  ${If} $2 != ""
+    System::Call 'kernel32::MoveFileExW(w r2, w "$INSTDIR\${APP_EXE}", i 9) i.r1'
+  ${ElseIf} $4 == ""
+    Delete "$INSTDIR\${APP_EXE}"
+    Delete "$INSTDIR\Uninstall.exe"
+    Delete "$SMPROGRAMS\${APP_ID}.lnk"
+    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  ${EndIf}
+  Goto failed
+replace_failed:
+  Delete "$0"
+  ${If} $5 != ""
+    Delete "$5"
+  ${EndIf}
+  ${If} $2 != ""
+    Delete "$2"
+  ${EndIf}
+failed:
+  MessageBox MB_ICONEXCLAMATION "The installation could not be completed." /SD IDOK
+  SetErrorLevel 1
+  Abort
+installed:
+  System::Call 'kernel32::CloseHandle(p r9)'
+SectionEnd
+
+Section "Uninstall"
+  SetShellVarContext current
+  SetRegView 64
+  !insertmacro RequireStopped
+  ClearErrors
+  Delete "$INSTDIR\${APP_EXE}"
+  IfErrors uninstall_failed
+  ReadRegStr $0 HKCU "${RUN_KEY}" "${APP_ID}"
+  ClearErrors
+  ${If} $0 == '$\"$INSTDIR\${APP_EXE}$\"'
+    DeleteRegValue HKCU "${RUN_KEY}" "${APP_ID}"
+    IfErrors uninstall_failed
+  ${EndIf}
+  Delete "$SMPROGRAMS\${APP_ID}.lnk"
+  IfErrors uninstall_failed
+  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "DisplayName"
+  ClearErrors
+  ${If} $0 != ""
+    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+    IfErrors uninstall_failed
+  ${EndIf}
+  Delete "$INSTDIR\Uninstall.exe"
+  IfErrors uninstall_failed
+  RMDir "$INSTDIR"
+  System::Call 'kernel32::CloseHandle(p r9)'
+  Goto uninstalled
+uninstall_failed:
+  MessageBox MB_ICONEXCLAMATION "The installation could not be fully removed." /SD IDOK
+  SetErrorLevel 1
+  Abort
+uninstalled:
+SectionEnd

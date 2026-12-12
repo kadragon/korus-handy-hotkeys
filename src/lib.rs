@@ -20,6 +20,7 @@ pub use keyboard::run_direct_shortcuts;
 pub use tray::run_tray;
 
 pub use actions::ActionId;
+pub mod release_manifest;
 
 /// The result of requesting the information dialog once.
 #[derive(Debug, PartialEq, Eq)]
