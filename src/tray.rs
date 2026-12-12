@@ -1,4 +1,4 @@
-use crate::{config::Mapping, keyboard};
+use crate::{ActionId, config::Mapping, keyboard, settings};
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetLastActivePopup, IDI_APPLICATION, LoadIconW, MB_ICONERROR, MB_OK, MESSAGEBOX_STYLE,
     MF_CHECKED, MF_GRAYED, MF_STRING, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
     WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{Error, HSTRING, Owned, PCWSTR, Result, w};
@@ -33,6 +33,7 @@ const SHORTCUTS: usize = 2;
 const SIGN_IN: usize = 3;
 const ABOUT: usize = 4;
 const EXIT: usize = 5;
+const SETTINGS: usize = 6;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "KorusHandyHotkeys";
 
@@ -173,10 +174,12 @@ impl Tray {
     fn reload(&mut self) {
         match fs::read_to_string(&self.config_file) {
             Ok(text) if self.last_read.as_ref() != Some(&text) => {
-                self.config_error = self.mapping.apply(&text).is_err();
-                self.has_valid_mapping |= !self.config_error;
-                self.last_read = Some(text);
-                self.update_binding();
+                if let Ok(mapping) = Mapping::parse(&text) {
+                    self.apply_settings(text, mapping);
+                } else {
+                    self.config_error = true;
+                    self.last_read = Some(text);
+                }
             }
             Ok(_) => {}
             Err(_) => {
@@ -186,13 +189,17 @@ impl Tray {
         }
     }
 
-    fn active_binding(&self) -> Option<crate::config::AltLetter> {
-        self.mapping
-            .active(self.paused || !self.icon_present || !self.has_valid_mapping)
+    fn apply_settings(&mut self, text: String, mapping: Mapping) {
+        self.mapping = mapping;
+        self.last_read = Some(text);
+        self.has_valid_mapping = true;
+        self.config_error = false;
+        self.update_binding();
     }
 
     fn update_binding(&self) {
-        self.keyboard.set_binding(self.active_binding());
+        let active = !self.paused && self.icon_present && self.has_valid_mapping;
+        self.keyboard.set_bindings(active.then_some(&self.mapping));
     }
 
     fn register_icon(&mut self) {
@@ -202,19 +209,35 @@ impl Tray {
     }
 
     fn shortcut_text(&self) -> String {
-        let binding = self.active_binding().map(String::from);
-        let status = binding
-            .as_deref()
-            .unwrap_or(if self.paused { "Paused" } else { "Disabled" });
-        let note = if self.config_error {
-            "\nInvalid configuration. The last valid mapping is retained."
-        } else {
-            ""
-        };
-        format!(
-            "Document information  {status}{note}\n\n{}",
-            self.config_file.display()
-        )
+        let mut lines = Vec::new();
+        if self.paused {
+            lines.push("Paused".into());
+        }
+        if self.config_error {
+            lines.push("Invalid configuration. The last valid mapping is retained.".into());
+        }
+        if self.has_valid_mapping {
+            for &action in ActionId::ALL {
+                let binding = self.mapping.binding(action);
+                if let Some(key) = binding.key {
+                    let status = if binding.enabled { "" } else { " (disabled)" };
+                    let warning = if action.may_take_effect_immediately() {
+                        " (may take effect immediately)"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "{}  {}{status}{warning}",
+                        action.label(),
+                        String::from(key)
+                    ));
+                }
+            }
+        }
+        if lines.is_empty() {
+            lines.push("No shortcuts configured.".into());
+        }
+        format!("{}\n\n{}", lines.join("\n"), self.config_file.display())
     }
 }
 
@@ -230,6 +253,7 @@ fn show_menu(hwnd: HWND) -> Result<()> {
             if paused { w!("Resume") } else { w!("Pause") },
         )?;
         AppendMenuW(*menu, MF_STRING, SHORTCUTS, w!("Current shortcuts"))?;
+        AppendMenuW(*menu, MF_STRING, SETTINGS, w!("Settings"))?;
         let flags = match sign_in {
             Some(true) => MF_STRING | MF_CHECKED,
             Some(false) => MF_STRING,
@@ -270,6 +294,7 @@ fn show_menu(hwnd: HWND) -> Result<()> {
                 message(hwnd, &text, MB_OK);
             }
         }
+        SETTINGS => open_settings(hwnd)?,
         SIGN_IN if let Some(sign_in) = sign_in => set_login_entry(!sign_in)?,
         ABOUT => message(
             hwnd,
@@ -280,6 +305,25 @@ fn show_menu(hwnd: HWND) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+fn open_settings(hwnd: HWND) -> Result<()> {
+    let snapshot = TRAY.with_borrow(|slot| {
+        slot.as_ref()
+            .map(|tray| (tray.config_file.clone(), tray.mapping.clone()))
+    });
+    if let Some((path, mapping)) = snapshot {
+        settings::open(hwnd, path, mapping)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_settings(text: String, mapping: Mapping) {
+    TRAY.with_borrow_mut(|slot| {
+        if let Some(tray) = slot {
+            tray.apply_settings(text, mapping);
+        }
+    });
 }
 
 fn message(hwnd: HWND, text: &str, style: MESSAGEBOX_STYLE) {
@@ -293,6 +337,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, word: WPARAM, long: 
     }
     if msg != 0 && msg == TASKBAR_CREATED.get() {
         RECREATE_ICON.set(true);
+        return LRESULT(0);
+    }
+    if msg == WM_COMMAND && word.0 & 0xffff == SETTINGS {
+        if !MENU_OPEN.replace(true) {
+            if let Err(error) = open_settings(hwnd) {
+                message(hwnd, &error.to_string(), MB_ICONERROR);
+            }
+            MENU_OPEN.set(false);
+        }
         return LRESULT(0);
     }
     if msg == ICON_MESSAGE && matches!(long.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU)

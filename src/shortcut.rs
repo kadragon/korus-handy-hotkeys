@@ -1,15 +1,3 @@
-use crate::ActionId;
-use crate::config::AltLetter;
-
-pub(crate) fn physical_action(
-    scan: u32,
-    extended: bool,
-    binding: Option<AltLetter>,
-) -> Option<ActionId> {
-    (!extended && binding.is_some_and(|key| key.scan() == scan))
-        .then_some(ActionId::DocumentInformation)
-}
-
 #[derive(Default)]
 pub(crate) enum HeldShortcut {
     #[default]
@@ -49,16 +37,17 @@ impl HeldShortcut {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AltLetter;
     use std::cell::Cell;
 
     #[test]
-    fn tab_function_keys_and_unbound_physical_keys_pass_through() {
-        let binding = Some(AltLetter::DEFAULT);
-        assert_eq!(physical_action(0x0f, false, binding), None); // Tab
-        assert_eq!(physical_action(0x3e, false, binding), None); // F4
-        assert_eq!(physical_action(0x18, false, binding), None);
-        assert_eq!(physical_action(0x17, true, binding), None);
-        assert_eq!(physical_action(0x17, false, None), None);
+    fn tab_function_keys_and_extended_keys_are_not_physical_letters() {
+        const SCAN_TAB: u32 = 0x0f;
+        const SCAN_F4: u32 = 0x3e;
+        assert_eq!(AltLetter::from_scan(SCAN_TAB, false), None);
+        assert_eq!(AltLetter::from_scan(SCAN_F4, false), None);
+        assert_eq!(AltLetter::from_scan(0x17, true), None);
+        assert_eq!(AltLetter::from_scan(0x17, false), Some(AltLetter::DEFAULT));
     }
 
     #[test]

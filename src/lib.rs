@@ -1,7 +1,10 @@
+mod actions;
 #[cfg(any(windows, test))]
 mod config;
 #[cfg(windows)]
 mod keyboard;
+#[cfg(windows)]
+mod settings;
 #[cfg(any(windows, test))]
 mod shortcut;
 #[cfg(windows)]
@@ -14,11 +17,7 @@ pub use keyboard::run_direct_shortcuts;
 #[cfg(windows)]
 pub use tray::run_tray;
 
-/// The verified HANDY command bound to the direct shortcut.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActionId {
-    DocumentInformation,
-}
+pub use actions::ActionId;
 
 /// The result of requesting the information dialog once.
 #[derive(Debug, PartialEq, Eq)]
@@ -57,18 +56,18 @@ trait DocumentAutomation {
     type Invocation;
 
     fn foreground_document(&self) -> Option<Self::Window>;
-    fn resolve(&self, window: Self::Window) -> Option<Self::Target>;
+    fn resolve(&self, window: Self::Window, action: ActionId) -> Option<Self::Target>;
     fn prepare_invocation(&self, target: &Self::Target) -> Option<Self::Invocation>;
     fn same_target(&self, first: &Self::Target, current: &Self::Target) -> bool;
     fn invoke(&self, invocation: Self::Invocation) -> OpenResult;
 }
 
 #[cfg(any(windows, test))]
-fn request_information(automation: &impl DocumentAutomation) -> OpenResult {
+fn request_action(automation: &impl DocumentAutomation, action: ActionId) -> OpenResult {
     let Some(window) = automation.foreground_document() else {
         return OpenResult::Skipped;
     };
-    let Some(target) = automation.resolve(window) else {
+    let Some(target) = automation.resolve(window, action) else {
         return OpenResult::Skipped;
     };
     let Some(invocation) = automation.prepare_invocation(&target) else {
@@ -77,7 +76,7 @@ fn request_information(automation: &impl DocumentAutomation) -> OpenResult {
     if automation.foreground_document() != Some(window) {
         return OpenResult::Skipped;
     }
-    let Some(current) = automation.resolve(window) else {
+    let Some(current) = automation.resolve(window, action) else {
         return OpenResult::Skipped;
     };
     if !automation.same_target(&target, &current)

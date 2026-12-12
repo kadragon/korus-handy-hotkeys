@@ -1,4 +1,4 @@
-use super::{Button, DocumentAutomation, OpenResult, request_information, unique_button};
+use super::{ActionId, Button, DocumentAutomation, OpenResult, request_action, unique_button};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
@@ -23,8 +23,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Owned, PCWSTR, PWSTR, w};
 
-const INFORMATION_BUTTON: &str = "문서정보·결재선·수신자 지정";
-
 pub(super) fn open_document_information(window_handle: isize, process_id: u32) -> OpenResult {
     let Some(document) = capture_foreground() else {
         return OpenResult::Skipped;
@@ -32,11 +30,12 @@ pub(super) fn open_document_information(window_handle: isize, process_id: u32) -
     if document.hwnd != window_handle || document.process_id != process_id {
         return OpenResult::Skipped;
     }
-    invoke_information(document, &|| true)
+    invoke_action(document, ActionId::DocumentInformation, &|| true)
 }
 
-pub(super) fn invoke_information(
+pub(super) fn invoke_action(
     document: ForegroundDocument,
+    action: ActionId,
     active: &dyn Fn() -> bool,
 ) -> OpenResult {
     // All COM interfaces below are released before uninitializing this thread's apartment.
@@ -45,7 +44,7 @@ pub(super) fn invoke_information(
     };
     let _apartment = Apartment;
     Automation::new(document, active).map_or(OpenResult::Skipped, |automation| {
-        request_information(&automation)
+        request_action(&automation, action)
     })
 }
 
@@ -59,7 +58,7 @@ impl Drop for Apartment {
 
 struct Automation<'a> {
     client: IUIAutomation,
-    button: IUIAutomationCondition,
+    button_type: IUIAutomationCondition,
     dialog: IUIAutomationCondition,
     expected: ForegroundDocument,
     active: &'a dyn Fn() -> bool,
@@ -77,13 +76,10 @@ impl<'a> Automation<'a> {
                 UIA_ControlTypePropertyId,
                 &UIA_ButtonControlTypeId.0.into(),
             )?;
-            let button_name =
-                client.CreatePropertyCondition(UIA_NamePropertyId, &INFORMATION_BUTTON.into())?;
-            let button = client.CreateAndCondition(&button_type, &button_name)?;
             let dialog = client.CreatePropertyCondition(UIA_IsDialogPropertyId, &true.into())?;
             Ok(Self {
                 client,
-                button,
+                button_type,
                 dialog,
                 expected,
                 active,
@@ -160,7 +156,7 @@ impl DocumentAutomation for Automation<'_> {
         (actual == self.expected && actual.is_handy() && (self.active)()).then_some(actual)
     }
 
-    fn resolve(&self, document: ForegroundDocument) -> Option<Target> {
+    fn resolve(&self, document: ForegroundDocument, action: ActionId) -> Option<Target> {
         unsafe {
             let hwnd = HWND(document.hwnd as _);
             let root = self.client.ElementFromHandle(hwnd).ok()?;
@@ -181,10 +177,25 @@ impl DocumentAutomation for Automation<'_> {
 
             // The toolbar can be nested under a native child absent from the UIA document tree.
             // Enumerating the native toolbar class also avoids depending on control ID 2.
+            let mut name = self
+                .client
+                .CreatePropertyCondition(UIA_NamePropertyId, &action.label().into())
+                .ok()?;
+            if let Some(alias) = action.alternate_label() {
+                let alias = self
+                    .client
+                    .CreatePropertyCondition(UIA_NamePropertyId, &alias.into())
+                    .ok()?;
+                name = self.client.CreateOrCondition(&name, &alias).ok()?;
+            }
+            let condition = self
+                .client
+                .CreateAndCondition(&self.button_type, &name)
+                .ok()?;
             let mut matches = Vec::new();
             for handle in native_toolbars(hwnd) {
                 let toolbar = self.client.ElementFromHandle(handle).ok()?;
-                let buttons = toolbar.FindAll(TreeScope_Descendants, &self.button).ok()?;
+                let buttons = toolbar.FindAll(TreeScope_Descendants, &condition).ok()?;
                 for button_index in 0..buttons.Length().ok()? {
                     let button = buttons.GetElement(button_index).ok()?;
                     if toolbar.CurrentProcessId().ok()? as u32 != document.process_id
