@@ -10,15 +10,20 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::{Builder, NamedTempFile, TempPath};
 use ureq::http::Uri;
 use ureq::tls::{TlsConfig, TlsProvider};
+use windows::Win32::Foundation::{DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WOW64_64KEY};
 
@@ -58,8 +63,17 @@ struct UpdateState {
     ready: Option<StagedUpdate>,
 }
 
+enum ReleaseCheck {
+    Current,
+    Unchanged,
+    Staged(StagedUpdate),
+}
+
 impl UpdateState {
     fn status(&self) -> String {
+        if self.checking {
+            return self.text.to_owned();
+        }
         self.ready.as_ref().map_or_else(
             || self.text.to_owned(),
             |ready| {
@@ -76,17 +90,24 @@ impl UpdateState {
         self.text = "Checking for updates…";
     }
 
-    fn finish(&mut self, result: CheckResult<Option<StagedUpdate>>) {
+    fn finish(&mut self, result: CheckResult<ReleaseCheck>) {
         self.checking = false;
         match result {
-            Ok(Some(update)) => self.ready = Some(update),
-            Ok(None) => self.text = "No newer stable version is available.",
-            Err(_) => self.text = "The update check or verification could not complete.",
+            Ok(ReleaseCheck::Staged(update)) => self.ready = Some(update),
+            Ok(ReleaseCheck::Unchanged) => {}
+            Ok(ReleaseCheck::Current) => {
+                self.ready = None;
+                self.text = "No newer stable version is available.";
+            }
+            Err(_) => {
+                self.ready = None;
+                self.text = "The update check or verification could not complete.";
+            }
         }
     }
 
     fn take_on_exit(&mut self, reason: ExitReason) -> Option<StagedUpdate> {
-        if reason == ExitReason::TrayExit {
+        if reason == ExitReason::TrayExit && !self.checking {
             self.ready.take()
         } else {
             None
@@ -145,17 +166,14 @@ impl Updates {
         if state.checking {
             return;
         }
-        let newest = state
-            .ready
-            .as_ref()
-            .map_or_else(|| config.current.clone(), |ready| ready.version.clone());
+        let cached_manifest = state.ready.as_ref().map(|ready| ready.manifest.clone());
         state.begin();
         drop(state);
         let worker_state = Arc::clone(&self.state);
         if std::thread::Builder::new()
             .name("handy-update".into())
             .spawn(move || {
-                let result = request_update(&config, &newest);
+                let result = request_update(&config, cached_manifest.as_deref());
                 if let Ok(mut state) = worker_state.lock() {
                     state.finish(result);
                 }
@@ -178,22 +196,43 @@ impl Updates {
             .lock()
             .ok()
             .and_then(|mut state| state.take_on_exit(reason));
-        if let Some(update) = update
-            && registered_installation().as_ref() == Some(&config.installation)
-        {
-            let mut destination = OsString::from("/D=");
-            destination.push(&config.installation);
+        if let Some(update) = update {
+            if registered_installation().as_ref() != Some(&config.installation) {
+                return Err("The registered installation changed before exit".into());
+            }
             launch_staged(update, &config.current, &config.key, |path| {
-                Command::new(path)
-                    .arg("/S")
-                    .arg(format!("/WAITPID={}", process::id()))
-                    .raw_arg(&destination)
-                    .spawn()?;
-                Ok(())
+                spawn_installer(path, &config.installation, &config.current).map(|_| ())
             })?;
         }
         Ok(())
     }
+}
+
+fn spawn_installer(path: &Path, installation: &Path, current: &Version) -> io::Result<Child> {
+    let helper = unsafe {
+        let process = GetCurrentProcess();
+        let mut handle = HANDLE::default();
+        DuplicateHandle(
+            process,
+            process,
+            process,
+            &mut handle,
+            (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE).0,
+            false,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+        .map_err(io::Error::other)?;
+        OwnedHandle::from_raw_handle(handle.0)
+    };
+    let mut destination = OsString::from("/D=");
+    destination.push(installation);
+    Command::new(path)
+        .arg("/S")
+        .arg("/WAITHELPER")
+        .arg(format!("/FROMVERSION={current}"))
+        .stdin(Stdio::from(helper))
+        .raw_arg(destination)
+        .spawn()
 }
 
 fn registered_installation() -> Option<PathBuf> {
@@ -240,7 +279,7 @@ struct LatestRelease {
     prerelease: bool,
 }
 
-fn request_update(config: &Config, newest: &Version) -> CheckResult<Option<StagedUpdate>> {
+fn request_update(config: &Config, cached_manifest: Option<&[u8]>) -> CheckResult<ReleaseCheck> {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
         .build();
@@ -249,16 +288,21 @@ fn request_update(config: &Config, newest: &Version) -> CheckResult<Option<Stage
         .https_only(true)
         .http_status_as_error(false)
         .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(25)))
+        .timeout_global(Some(Duration::from_secs(900)))
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
         .user_agent("KorusHandyHotkeys")
         .build()
         .into();
     let response = agent
         .get(LATEST)
+        .config()
+        .timeout_global(Some(Duration::from_secs(25)))
+        .build()
         .header("Accept", "application/vnd.github+json")
         .call()?;
     if response.status().as_u16() == 404 {
-        return Ok(None);
+        return Ok(ReleaseCheck::Current);
     }
     if !response.status().is_success() {
         return Err("Release check did not succeed".into());
@@ -267,7 +311,7 @@ fn request_update(config: &Config, newest: &Version) -> CheckResult<Option<Stage
         response.into_body().into_reader(),
         MAX_RELEASE_JSON,
     )?)?;
-    stage_release(config, newest, latest, |tag, asset| {
+    stage_release(config, cached_manifest, latest, |tag, asset| {
         download_asset(&agent, format!("{ASSETS}/{tag}/{asset}"))
     })
 }
@@ -313,12 +357,12 @@ fn is_release_download(uri: &Uri) -> bool {
 
 fn stage_release(
     config: &Config,
-    newest: &Version,
+    cached_manifest: Option<&[u8]>,
     latest: LatestRelease,
     fetch: impl Fn(&str, &str) -> CheckResult<Box<dyn Read>>,
-) -> CheckResult<Option<StagedUpdate>> {
+) -> CheckResult<ReleaseCheck> {
     if latest.draft || latest.prerelease {
-        return Ok(None);
+        return Ok(ReleaseCheck::Current);
     }
     let version = Version::parse(
         latest
@@ -326,8 +370,8 @@ fn stage_release(
             .strip_prefix('v')
             .ok_or("Invalid release tag")?,
     )?;
-    if &version <= newest || !version.pre.is_empty() || !version.build.is_empty() {
-        return Ok(None);
+    if version <= config.current || !version.pre.is_empty() || !version.build.is_empty() {
+        return Ok(ReleaseCheck::Current);
     }
     let tag = format!("v{version}");
     if tag != latest.tag_name {
@@ -338,6 +382,9 @@ fn stage_release(
     let verified = ReleaseManifest::verify(&manifest, &signature, &config.key)?;
     if verified.version() != &version {
         return Err("Signed version does not match the release tag".into());
+    }
+    if cached_manifest == Some(&manifest) {
+        return Ok(ReleaseCheck::Unchanged);
     }
     fs::create_dir_all(&config.directory)?;
     let mut installer = Builder::new()
@@ -351,7 +398,7 @@ fn stage_release(
     }
     installer.as_file_mut().seek(SeekFrom::Start(0))?;
     verified.verify_installer(installer.as_file_mut())?;
-    Ok(Some(StagedUpdate {
+    Ok(ReleaseCheck::Staged(StagedUpdate {
         version,
         manifest,
         signature,
@@ -378,12 +425,12 @@ fn launch_staged(
     if verified.version() <= current || verified.version() != &stage.version {
         return Err("Staged version is not a newer verified release".into());
     }
-    let path = stage.installer.into_temp_path();
+    let mut path = stage.installer.into_temp_path();
     let input = locked_installer(&path)?;
     verified.verify_installer(&input)?;
     launch(&path)?;
     drop(input);
-    path.keep()?;
+    path.disable_cleanup(true);
     Ok(())
 }
 
@@ -399,7 +446,6 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use std::io::{Cursor, Write};
-    use std::process::Stdio;
 
     struct Fixture {
         config: Config,
@@ -433,21 +479,20 @@ mod tests {
             let manifest = ReleaseManifest::for_installer(signed_version, payload).unwrap();
             let manifest = serde_json::to_vec(&manifest).unwrap();
             let signature = self.signing.sign(&manifest).to_bytes();
-            stage_release(
-                &self.config,
-                &self.config.current,
-                release(tag),
-                |tag_received, asset| {
-                    assert_eq!(tag_received, tag);
-                    let bytes = match asset {
-                        MANIFEST_NAME => &manifest,
-                        SIGNATURE_NAME => &signature[..],
-                        INSTALLER_NAME => download,
-                        _ => panic!("unexpected asset"),
-                    };
-                    Ok(Box::new(Cursor::new(bytes.to_vec())))
-                },
-            )
+            stage_release(&self.config, None, release(tag), |tag_received, asset| {
+                assert_eq!(tag_received, tag);
+                let bytes = match asset {
+                    MANIFEST_NAME => &manifest,
+                    SIGNATURE_NAME => &signature[..],
+                    INSTALLER_NAME => download,
+                    _ => panic!("unexpected asset"),
+                };
+                Ok(Box::new(Cursor::new(bytes.to_vec())))
+            })
+            .map(|result| match result {
+                ReleaseCheck::Staged(update) => Some(update),
+                _ => None,
+            })
         }
     }
 
@@ -491,17 +536,14 @@ mod tests {
     fn older_prerelease_and_offline_checks_leave_existing_state_usable() {
         let fixture = Fixture::new();
         for latest in [release("v0.9.0"), release("v1.0.0"), release("v2.0.0-rc.1")] {
-            let result = stage_release(&fixture.config, &fixture.config.current, latest, |_, _| {
+            let result = stage_release(&fixture.config, None, latest, |_, _| {
                 panic!("non-upgrade must not request assets")
             });
-            assert!(result.unwrap().is_none());
+            assert!(matches!(result.unwrap(), ReleaseCheck::Current));
         }
-        let result = stage_release(
-            &fixture.config,
-            &fixture.config.current,
-            release("v1.1.0"),
-            |_, _| Err(io::Error::other("synthetic offline").into()),
-        );
+        let result = stage_release(&fixture.config, None, release("v1.1.0"), |_, _| {
+            Err(io::Error::other("synthetic offline").into())
+        });
         assert!(!fixture.config.directory.exists());
         let mut state = UpdateState {
             checking: false,
@@ -545,27 +587,79 @@ mod tests {
     }
 
     #[test]
-    fn verifies_and_spawns_a_locked_synthetic_windows_executable() {
+    fn a_released_package_can_be_retained_but_a_withdrawn_package_is_discarded() {
         let fixture = Fixture::new();
-        let payload = fs::read(std::env::current_exe().unwrap()).unwrap();
+        let bytes = b"synthetic package";
         let ready = fixture
-            .stage("v1.1.0", Version::new(1, 1, 0), &payload, &payload)
+            .stage("v1.1.0", Version::new(1, 1, 0), bytes, bytes)
             .unwrap()
             .unwrap();
-        launch_staged(
-            ready,
-            &fixture.config.current,
-            &fixture.config.key,
-            |path| {
-                let status = Command::new(path)
-                    .arg("--list")
-                    .stdout(Stdio::null())
-                    .status()?;
-                assert!(status.success());
-                Ok(())
+        let signature = ready.signature.clone();
+        let manifest = ready.manifest.clone();
+        let staged_path = ready.installer.path().to_owned();
+        let mut state = UpdateState {
+            checking: false,
+            text: "Waiting",
+            ready: Some(ready),
+        };
+        state.begin();
+        assert!(state.take_on_exit(ExitReason::TrayExit).is_none());
+        let check = stage_release(
+            &fixture.config,
+            Some(&manifest),
+            release("v1.1.0"),
+            |_, asset| {
+                let bytes = match asset {
+                    MANIFEST_NAME => &manifest,
+                    SIGNATURE_NAME => &signature,
+                    _ => panic!("unchanged package must not be downloaded again"),
+                };
+                Ok(Box::new(Cursor::new(bytes.clone())))
             },
-        )
+        );
+        state.finish(check);
+        assert!(staged_path.exists());
+        let check = stage_release(
+            &fixture.config,
+            Some(&manifest),
+            release("v1.0.0"),
+            |_, _| panic!("withdrawn package must not be requested"),
+        );
+        state.finish(check);
+        assert!(!staged_path.exists());
+        assert!(state.take_on_exit(ExitReason::TrayExit).is_none());
+    }
+
+    #[test]
+    #[ignore = "uses a synthetic installer and parent control pipe"]
+    fn hands_off_a_fixture_installer_with_the_native_process_handle() {
+        let installer = PathBuf::from(std::env::var_os("KORUS_FIXTURE_SETUP").unwrap());
+        let installation = PathBuf::from(std::env::var_os("KORUS_FIXTURE_INSTALLATION").unwrap());
+        let version =
+            Version::parse(&std::env::var("KORUS_FIXTURE_INSTALLED_VERSION").unwrap()).unwrap();
+        let mut fixture = Fixture::new();
+        fixture.config.directory = installer.parent().unwrap().join("ready");
+        fixture.config.current = version.clone();
+        let payload = fs::read(&installer).unwrap();
+        let ready = fixture
+            .stage("v0.7.1", Version::new(0, 7, 1), &payload, &payload)
+            .unwrap()
+            .unwrap();
+        let mut child = None;
+        launch_staged(ready, &version, &fixture.config.key, |path| {
+            child = Some(spawn_installer(path, &installation, &version)?);
+            Ok(())
+        })
         .unwrap();
+        let mut child = child.unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        println!("HANDOFF {}", child.id());
+        io::stdout().flush().unwrap();
+        let mut signal = String::new();
+        io::stdin().read_line(&mut signal).unwrap();
+        if signal.trim() == "abnormal" {
+            std::process::exit(73);
+        }
     }
 
     #[test]

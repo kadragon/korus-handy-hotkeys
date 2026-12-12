@@ -155,8 +155,13 @@ pub fn run_tray() -> Result<()> {
     if result.is_ok()
         && unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } == 0
         && let Some(updates) = updates
+        && updates.on_exit(exit).is_err()
     {
-        let _ = updates.on_exit(exit);
+        message(
+            HWND::default(),
+            "The prepared update could not be started.",
+            MB_ICONERROR,
+        );
     }
     result
 }
@@ -498,8 +503,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, word: WPARAM, long: 
         return LRESULT(0);
     }
     if msg == WM_TIMER && word.0 == UPDATES_TIMER {
-        TRAY.with_borrow(|slot| {
-            if let Some(tray) = slot {
+        TRAY.with(|slot| {
+            if let Ok(state) = slot.try_borrow()
+                && let Some(tray) = state.as_ref()
+            {
                 tray.updates.check();
             }
         });

@@ -10,7 +10,7 @@ Set `KORUS_UPDATE_SIGNING_KEY` as a repository Actions secret containing the 32-
 
 The installer uses the current user's Local AppData Programs directory and adds a Start menu entry and a per-user uninstall entry. Sign-in remains opt-in through the tray. Exit the tray before installing a replacement. Upgrading or uninstalling preserves the settings directory under Local AppData.
 
-The release build bundles the public key from `KORUS_UPDATE_PUBLIC_KEY`. It checks the fixed GitHub release repository at startup and daily when running from the registered per-user installation. About shows the status. A verified package is rechecked on tray Exit. The installer waits for the exiting helper process before changing installed files.
+The release build bundles the public key from `KORUS_UPDATE_PUBLIC_KEY`. It checks the fixed GitHub release repository at startup and daily when running from the registered per-user installation. About shows the status. A withdrawn or unverifiable package is removed from the ready state. On tray Exit the app verifies the package again. The installer requires normal helper exit and the expected installed version and location before changing files.
 
 To compile a local package, build the Windows x64 executable, then run the packaging script with its version, path and a destination directory.
 
