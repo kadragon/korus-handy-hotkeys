@@ -98,32 +98,7 @@ pub fn run_tray() -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
-    let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
-    let class = WNDCLASSW {
-        hInstance: instance,
-        lpszClassName: WINDOW_CLASS,
-        lpfnWndProc: Some(window_proc),
-        ..Default::default()
-    };
-    if unsafe { RegisterClassW(&class) } == 0 {
-        return Err(Error::from_thread());
-    }
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            WINDOW_CLASS,
-            TITLE,
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(instance),
-            None,
-        )?
-    };
+    let hwnd = create_tray_window()?;
     let mut tray = Tray::new(hwnd, config_file, &root)?;
     tray.reload();
     tray.register_icon();
@@ -151,19 +126,51 @@ pub fn run_tray() -> Result<()> {
         }
         tray.updates
     });
-    let _ = unsafe { DestroyWindow(hwnd) };
-    if result.is_ok()
+    let update_failed = result.is_ok()
         && unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } == 0
-        && let Some(updates) = updates
-        && updates.on_exit(exit).is_err()
-    {
+        && updates.is_some_and(|updates| updates.on_exit(exit).is_err());
+    finish_tray_window(hwnd, update_failed);
+    result
+}
+
+fn create_tray_window() -> Result<HWND> {
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
+    let class = WNDCLASSW {
+        hInstance: instance,
+        lpszClassName: WINDOW_CLASS,
+        lpfnWndProc: Some(window_proc),
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&class) } == 0 {
+        return Err(Error::from_thread());
+    }
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            WINDOW_CLASS,
+            TITLE,
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }
+}
+
+fn finish_tray_window(hwnd: HWND, update_failed: bool) {
+    if update_failed {
         message(
-            HWND::default(),
+            hwnd,
             "The prepared update could not be started.",
             MB_ICONERROR,
         );
     }
-    result
+    let _ = unsafe { DestroyWindow(hwnd) };
 }
 
 struct FocusHook(HWINEVENTHOOK);
@@ -583,6 +590,15 @@ mod tests {
         let text = about_text(&updates);
         assert!(text.contains("Local build. Automatic updates are disabled."));
         message(HWND::default(), &text, MB_OK);
+    }
+
+    #[test]
+    #[ignore = "opens a synthetic update failure dialog; run on a private desktop"]
+    fn exit_failure_dialog_remains_open_after_message_loop() {
+        let hwnd = create_tray_window().unwrap();
+        unsafe { PostQuitMessage(0) };
+        keyboard::message_loop().unwrap();
+        finish_tray_window(hwnd, true);
     }
 
     #[test]
