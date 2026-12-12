@@ -1,6 +1,8 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(windows)]
 fn main() -> windows::core::Result<()> {
-    korus_handy_hotkeys::run_direct_shortcuts()
+    korus_handy_hotkeys::run_tray()
 }
 
 #[cfg(not(windows))]

@@ -32,16 +32,19 @@ pub(super) fn open_document_information(window_handle: isize, process_id: u32) -
     if document.hwnd != window_handle || document.process_id != process_id {
         return OpenResult::Skipped;
     }
-    invoke_information(document)
+    invoke_information(document, &|| true)
 }
 
-pub(super) fn invoke_information(document: ForegroundDocument) -> OpenResult {
+pub(super) fn invoke_information(
+    document: ForegroundDocument,
+    active: &dyn Fn() -> bool,
+) -> OpenResult {
     // All COM interfaces below are released before uninitializing this thread's apartment.
     let Ok(()) = (unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }) else {
         return OpenResult::Skipped;
     };
     let _apartment = Apartment;
-    Automation::new(document).map_or(OpenResult::Skipped, |automation| {
+    Automation::new(document, active).map_or(OpenResult::Skipped, |automation| {
         request_information(&automation)
     })
 }
@@ -54,15 +57,19 @@ impl Drop for Apartment {
     }
 }
 
-struct Automation {
+struct Automation<'a> {
     client: IUIAutomation,
     button: IUIAutomationCondition,
     dialog: IUIAutomationCondition,
     expected: ForegroundDocument,
+    active: &'a dyn Fn() -> bool,
 }
 
-impl Automation {
-    fn new(expected: ForegroundDocument) -> windows::core::Result<Self> {
+impl<'a> Automation<'a> {
+    fn new(
+        expected: ForegroundDocument,
+        active: &'a dyn Fn() -> bool,
+    ) -> windows::core::Result<Self> {
         unsafe {
             let client: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
@@ -79,6 +86,7 @@ impl Automation {
                 button,
                 dialog,
                 expected,
+                active,
             })
         }
     }
@@ -142,14 +150,14 @@ struct Target {
     button: IUIAutomationElement,
 }
 
-impl DocumentAutomation for Automation {
+impl DocumentAutomation for Automation<'_> {
     type Window = ForegroundDocument;
     type Target = Target;
     type Invocation = IUIAutomationInvokePattern;
 
     fn foreground_document(&self) -> Option<ForegroundDocument> {
         let actual = capture_foreground()?;
-        (actual == self.expected && actual.is_handy()).then_some(actual)
+        (actual == self.expected && actual.is_handy() && (self.active)()).then_some(actual)
     }
 
     fn resolve(&self, document: ForegroundDocument) -> Option<Target> {

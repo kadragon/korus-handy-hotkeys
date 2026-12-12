@@ -1,7 +1,13 @@
 use crate::ActionId;
+use crate::config::AltLetter;
 
-pub(crate) fn physical_action(scan: u32, extended: bool) -> Option<ActionId> {
-    (scan == 0x17 && !extended).then_some(ActionId::DocumentInformation)
+pub(crate) fn physical_action(
+    scan: u32,
+    extended: bool,
+    binding: Option<AltLetter>,
+) -> Option<ActionId> {
+    (!extended && binding.is_some_and(|key| key.scan() == scan))
+        .then_some(ActionId::DocumentInformation)
 }
 
 #[derive(Default)]
@@ -47,10 +53,12 @@ mod tests {
 
     #[test]
     fn tab_function_keys_and_unbound_physical_keys_pass_through() {
-        assert_eq!(physical_action(0x0f, false), None); // Tab
-        assert_eq!(physical_action(0x3e, false), None); // F4
-        assert_eq!(physical_action(0x18, false), None);
-        assert_eq!(physical_action(0x17, true), None);
+        let binding = Some(AltLetter::DEFAULT);
+        assert_eq!(physical_action(0x0f, false, binding), None); // Tab
+        assert_eq!(physical_action(0x3e, false, binding), None); // F4
+        assert_eq!(physical_action(0x18, false, binding), None);
+        assert_eq!(physical_action(0x17, true, binding), None);
+        assert_eq!(physical_action(0x17, false, None), None);
     }
 
     #[test]
