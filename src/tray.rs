@@ -1,4 +1,4 @@
-use crate::{ActionId, config::Mapping, keyboard, settings};
+use crate::{ActionId, config::Mapping, keyboard, settings, tips::TipWindows};
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -6,17 +6,20 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    EVENT_OBJECT_FOCUS, EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND, GetCursorPos,
     GetLastActivePopup, IDI_APPLICATION, LoadIconW, MB_ICONERROR, MB_OK, MESSAGEBOX_STYLE,
     MF_CHECKED, MF_GRAYED, MF_STRING, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{Error, HSTRING, Owned, PCWSTR, Result, w};
 use winreg::{
@@ -28,6 +31,7 @@ const TITLE: PCWSTR = w!("KORUS Handy Hotkeys");
 const WINDOW_CLASS: PCWSTR = w!("KorusHandyHotkeysTray");
 const ICON_MESSAGE: u32 = WM_APP + 1;
 const CONFIG_TIMER: usize = 1;
+const TIPS_TIMER: usize = 2;
 const PAUSE: usize = 1;
 const SHORTCUTS: usize = 2;
 const SIGN_IN: usize = 3;
@@ -47,6 +51,7 @@ thread_local! {
 struct Tray {
     icon: NOTIFYICONDATAW,
     keyboard: keyboard::KeyboardListener,
+    tips: TipWindows,
     icon_present: bool,
     config_file: PathBuf,
     last_read: Option<String>,
@@ -109,12 +114,20 @@ pub fn run_tray() -> Result<()> {
     let mut tray = Tray::new(hwnd, config_file)?;
     tray.reload();
     tray.register_icon();
-    if unsafe { SetTimer(Some(hwnd), CONFIG_TIMER, 1_000, None) } == 0 {
+    if unsafe { SetTimer(Some(hwnd), CONFIG_TIMER, 1_000, None) } == 0
+        || unsafe { SetTimer(Some(hwnd), TIPS_TIMER, 30, None) } == 0
+    {
         let error = Error::from_thread();
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &tray.icon) };
         return Err(error);
     }
     TRAY.set(Some(tray));
+    let _events = [
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_OBJECT_FOCUS,
+        EVENT_SYSTEM_DIALOGSTART,
+    ]
+    .map(FocusHook::install);
     let result = keyboard::message_loop();
     if let Some(tray) = TRAY.take()
         && tray.icon_present
@@ -123,6 +136,51 @@ pub fn run_tray() -> Result<()> {
     }
     let _ = unsafe { DestroyWindow(hwnd) };
     result
+}
+
+struct FocusHook(HWINEVENTHOOK);
+
+impl FocusHook {
+    fn install(event: u32) -> Self {
+        Self(unsafe {
+            SetWinEventHook(
+                event,
+                event,
+                None,
+                Some(focus_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        })
+    }
+}
+
+impl Drop for FocusHook {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { UnhookWinEvent(self.0) };
+        }
+    }
+}
+
+unsafe extern "system" fn focus_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    TRAY.with(|slot| {
+        if let Ok(mut state) = slot.try_borrow_mut()
+            && let Some(tray) = state.as_mut()
+        {
+            tray.keyboard.cancel_tips();
+            tray.tips.clear();
+        }
+    });
 }
 
 fn lock_instance(path: &Path) -> io::Result<Option<File>> {
@@ -161,6 +219,7 @@ impl Tray {
         Ok(Self {
             icon,
             keyboard: keyboard::KeyboardListener::start()?,
+            tips: TipWindows::default(),
             icon_present: false,
             config_file,
             last_read: None,
@@ -337,6 +396,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, word: WPARAM, long: 
     }
     if msg != 0 && msg == TASKBAR_CREATED.get() {
         RECREATE_ICON.set(true);
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && word.0 == TIPS_TIMER {
+        TRAY.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut()
+                && let Some(tray) = state.as_mut()
+            {
+                tray.keyboard.sync_tips(hwnd, &mut tray.tips);
+            }
+        });
         return LRESULT(0);
     }
     if msg == WM_COMMAND && word.0 & 0xffff == SETTINGS {

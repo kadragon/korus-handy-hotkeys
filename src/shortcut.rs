@@ -34,6 +34,52 @@ impl HeldShortcut {
     }
 }
 
+pub(crate) struct AltTap<W> {
+    held: [bool; 2],
+    candidate: Option<(W, bool)>,
+}
+
+impl<W> Default for AltTap<W> {
+    fn default() -> Self {
+        Self {
+            held: [false; 2],
+            candidate: None,
+        }
+    }
+}
+
+impl<W: Copy + Eq> AltTap<W> {
+    pub(crate) fn is_held(&self, side: usize) -> bool {
+        self.held[side]
+    }
+
+    pub(crate) fn alternate(
+        &mut self,
+        side: usize,
+        down: bool,
+        foreground: Option<W>,
+        cancel: bool,
+    ) -> Option<(W, bool)> {
+        if down {
+            if !self.held[side] {
+                self.held[side] = true;
+                self.candidate = foreground
+                    .filter(|_| !self.held[1 - side])
+                    .map(|document| (document, cancel));
+            }
+            return None;
+        }
+        self.held[side] = false;
+        self.candidate
+            .take()
+            .filter(|(document, _)| Some(*document) == foreground)
+    }
+
+    pub(crate) fn interrupt(&mut self) {
+        self.candidate = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +140,28 @@ mod tests {
         assert!(state.update(true, true, Some(1), |_| true));
         assert!(state.update(true, true, Some(1), |_| panic!("retried")));
         assert!(state.update(false, false, Some(1), |_| panic!("released")));
+    }
+
+    #[test]
+    fn alt_taps_only_complete_on_the_original_foreground_without_other_input() {
+        let mut alt = AltTap::default();
+        assert!(!alt.is_held(0));
+        assert_eq!(alt.alternate(0, true, Some(1), false), None);
+        assert!(alt.is_held(0));
+        assert_eq!(alt.alternate(0, true, Some(2), false), None);
+        assert_eq!(alt.alternate(0, false, Some(1), false), Some((1, false)));
+        alt.alternate(0, true, Some(1), true);
+        assert_eq!(alt.alternate(0, false, Some(1), false), Some((1, true)));
+        alt.alternate(0, true, Some(1), false);
+        assert_eq!(alt.alternate(0, false, Some(2), false), None);
+        for _ in [0x0f, 0x3e] {
+            alt.alternate(0, true, Some(1), false);
+            alt.interrupt();
+            assert_eq!(alt.alternate(0, false, Some(1), false), None);
+        }
+        alt.alternate(0, true, Some(1), false);
+        alt.alternate(1, true, Some(1), false);
+        assert_eq!(alt.alternate(1, false, Some(1), false), None);
+        assert_eq!(alt.alternate(0, false, Some(1), false), None);
     }
 }
