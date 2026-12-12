@@ -15,9 +15,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ControlTypePropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_NamePropertyId,
     UIA_WindowControlTypeId,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetLastInputInfo, IsWindowEnabled, LASTINPUTINFO,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GA_ROOT, GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
     GUITHREADINFO, GW_OWNER, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
@@ -84,7 +82,6 @@ struct ForegroundDocument {
     hwnd: HWND,
     focus: HWND,
     process_id: u32,
-    last_input: u32,
 }
 
 struct Target {
@@ -130,18 +127,10 @@ impl DocumentAutomation for Automation {
             {
                 return None;
             }
-            let mut input = LASTINPUTINFO {
-                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-                ..Default::default()
-            };
-            if !GetLastInputInfo(&mut input).as_bool() {
-                return None;
-            }
             Some(ForegroundDocument {
                 hwnd,
                 focus: gui.hwndFocus,
                 process_id,
-                last_input: input.dwTime,
             })
         }
     }
