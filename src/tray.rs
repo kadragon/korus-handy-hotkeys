@@ -1,5 +1,10 @@
 use crate::{
-    ActionId, config::Mapping, keyboard, settings, tips::TipWindows, windows::belongs_to_foreground,
+    ActionId,
+    config::Mapping,
+    keyboard, settings,
+    tips::TipWindows,
+    updates::{ExitReason, Updates},
+    windows::belongs_to_foreground,
 };
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
@@ -16,12 +21,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow,
     EVENT_OBJECT_FOCUS, EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND, GetCursorPos,
-    GetLastActivePopup, IDI_APPLICATION, LoadIconW, MB_ICONERROR, MB_OK, MESSAGEBOX_STYLE,
-    MF_CHECKED, MF_GRAYED, MF_STRING, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    GetLastActivePopup, GetSystemMetrics, IDI_APPLICATION, LoadIconW, MB_ICONERROR, MB_OK,
+    MESSAGEBOX_STYLE, MF_CHECKED, MF_GRAYED, MF_STRING, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SM_SHUTTINGDOWN, SetForegroundWindow, SetTimer,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW,
 };
 use windows::core::{Error, HSTRING, Owned, PCWSTR, Result, w};
 use winreg::{
@@ -34,6 +40,8 @@ const WINDOW_CLASS: PCWSTR = w!("KorusHandyHotkeysTray");
 const ICON_MESSAGE: u32 = WM_APP + 1;
 const CONFIG_TIMER: usize = 1;
 const TIPS_TIMER: usize = 2;
+const UPDATES_TIMER: usize = 3;
+const UPDATE_INTERVAL_MS: u32 = 24 * 60 * 60 * 1_000;
 const PAUSE: usize = 1;
 const SHORTCUTS: usize = 2;
 const SIGN_IN: usize = 3;
@@ -48,12 +56,15 @@ thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static RECREATE_ICON: Cell<bool> = const { Cell::new(false) };
     static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+    static EXIT_REASON: Cell<ExitReason> = const { Cell::new(ExitReason::Other) };
+    static SESSION_ENDING: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Tray {
     icon: NOTIFYICONDATAW,
     keyboard: keyboard::KeyboardListener,
     tips: TipWindows,
+    updates: Updates,
     icon_present: bool,
     config_file: PathBuf,
     last_read: Option<String>,
@@ -113,16 +124,18 @@ pub fn run_tray() -> Result<()> {
             None,
         )?
     };
-    let mut tray = Tray::new(hwnd, config_file)?;
+    let mut tray = Tray::new(hwnd, config_file, &root)?;
     tray.reload();
     tray.register_icon();
     if unsafe { SetTimer(Some(hwnd), CONFIG_TIMER, 1_000, None) } == 0
         || unsafe { SetTimer(Some(hwnd), TIPS_TIMER, 30, None) } == 0
+        || unsafe { SetTimer(Some(hwnd), UPDATES_TIMER, UPDATE_INTERVAL_MS, None) } == 0
     {
         let error = Error::from_thread();
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &tray.icon) };
         return Err(error);
     }
+    tray.updates.check();
     TRAY.set(Some(tray));
     let _events = [
         EVENT_SYSTEM_FOREGROUND,
@@ -131,12 +144,20 @@ pub fn run_tray() -> Result<()> {
     ]
     .map(FocusHook::install);
     let result = keyboard::message_loop();
-    if let Some(tray) = TRAY.take()
-        && tray.icon_present
-    {
-        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &tray.icon) };
-    }
+    let exit = EXIT_REASON.replace(ExitReason::Other);
+    let updates = TRAY.take().map(|tray| {
+        if tray.icon_present {
+            let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &tray.icon) };
+        }
+        tray.updates
+    });
     let _ = unsafe { DestroyWindow(hwnd) };
+    if result.is_ok()
+        && unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } == 0
+        && let Some(updates) = updates
+    {
+        let _ = updates.on_exit(exit);
+    }
     result
 }
 
@@ -203,7 +224,7 @@ fn lock_instance(path: &Path) -> io::Result<Option<File>> {
 }
 
 impl Tray {
-    fn new(hwnd: HWND, config_file: PathBuf) -> Result<Self> {
+    fn new(hwnd: HWND, config_file: PathBuf, root: &Path) -> Result<Self> {
         let mut icon = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -225,6 +246,7 @@ impl Tray {
             icon,
             keyboard: keyboard::KeyboardListener::start()?,
             tips: TipWindows::default(),
+            updates: Updates::new(root),
             icon_present: false,
             config_file,
             last_read: None,
@@ -360,12 +382,19 @@ fn show_menu(hwnd: HWND) -> Result<()> {
         }
         SETTINGS => open_settings(hwnd)?,
         SIGN_IN if let Some(sign_in) = sign_in => set_login_entry(!sign_in)?,
-        ABOUT => message(
-            hwnd,
-            concat!("KORUS Handy Hotkeys ", env!("CARGO_PKG_VERSION")),
-            MB_OK,
-        ),
-        EXIT => unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))? },
+        ABOUT => {
+            if let Some(text) =
+                TRAY.with_borrow(|slot| slot.as_ref().map(|tray| about_text(&tray.updates)))
+            {
+                message(hwnd, &text, MB_OK);
+            }
+        }
+        EXIT => {
+            if !SESSION_ENDING.get() {
+                EXIT_REASON.set(ExitReason::TrayExit);
+            }
+            unsafe { PostQuitMessage(0) };
+        }
         _ => {}
     }
     Ok(())
@@ -394,8 +423,26 @@ fn message(hwnd: HWND, text: &str, style: MESSAGEBOX_STYLE) {
     unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(text), TITLE, style) };
 }
 
+fn about_text(updates: &Updates) -> String {
+    format!(
+        "KORUS Handy Hotkeys {}\n\n{}",
+        env!("CARGO_PKG_VERSION"),
+        updates.status()
+    )
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, word: WPARAM, long: LPARAM) -> LRESULT {
-    if msg == WM_DESTROY || msg == WM_CLOSE {
+    if msg == WM_QUERYENDSESSION {
+        EXIT_REASON.set(ExitReason::Other);
+        SESSION_ENDING.set(true);
+        return LRESULT(1);
+    }
+    if msg == WM_ENDSESSION || msg == WM_DESTROY || msg == WM_CLOSE {
+        EXIT_REASON.set(ExitReason::Other);
+        if msg == WM_ENDSESSION && word.0 == 0 {
+            SESSION_ENDING.set(false);
+            return LRESULT(0);
+        }
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
     }
@@ -450,6 +497,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, word: WPARAM, long: 
         });
         return LRESULT(0);
     }
+    if msg == WM_TIMER && word.0 == UPDATES_TIMER {
+        TRAY.with_borrow(|slot| {
+            if let Some(tray) = slot {
+                tray.updates.check();
+            }
+        });
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(hwnd, msg, word, long) }
 }
 
@@ -491,6 +546,37 @@ fn write_login_entry(key: &RegKey, enabled: bool, executable: &Path) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_shutdown_and_window_close_cannot_keep_tray_exit_intent() {
+        std::thread::spawn(|| {
+            let window = HWND::default();
+            EXIT_REASON.set(ExitReason::TrayExit);
+            assert_eq!(
+                unsafe { window_proc(window, WM_QUERYENDSESSION, WPARAM(0), LPARAM(0)) }.0,
+                1
+            );
+            assert!(SESSION_ENDING.get());
+            assert!(EXIT_REASON.get() == ExitReason::Other);
+            unsafe { window_proc(window, WM_ENDSESSION, WPARAM(0), LPARAM(0)) };
+            assert!(!SESSION_ENDING.get());
+            EXIT_REASON.set(ExitReason::TrayExit);
+            unsafe { window_proc(window, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            assert!(EXIT_REASON.get() == ExitReason::Other);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    #[ignore = "opens a synthetic About window; run on a private desktop"]
+    fn shows_disabled_local_build_about_dialog() {
+        let temporary = tempfile::tempdir().unwrap();
+        let updates = Updates::new(temporary.path());
+        let text = about_text(&updates);
+        assert!(text.contains("Local build. Automatic updates are disabled."));
+        message(HWND::default(), &text, MB_OK);
+    }
 
     #[test]
     fn sign_in_is_opt_in_and_round_trips_in_an_isolated_registry_key() {

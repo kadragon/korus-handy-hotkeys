@@ -1,6 +1,6 @@
 use ed25519_dalek::{Signer, SigningKey};
 use korus_handy_hotkeys::release_manifest::{
-    INSTALLER_NAME, MANIFEST_NAME, ReleaseManifest, SIGNATURE_NAME,
+    INSTALLER_NAME, MANIFEST_NAME, ReleaseManifest, SIGNATURE_NAME, trusted_release_key,
 };
 use semver::Version;
 use std::error::Error;
@@ -17,14 +17,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     let signing_key = std::env::var("KORUS_UPDATE_SIGNING_KEY")?;
-    let public_key = std::env::var("KORUS_UPDATE_PUBLIC_KEY")?;
     let mut secret = [0; 32];
-    let mut public = [0; 32];
     hex::decode_to_slice(signing_key, &mut secret)?;
-    hex::decode_to_slice(public_key, &mut public)?;
     let key = SigningKey::from_bytes(&secret);
-    if key.verifying_key().to_bytes() != public {
-        return Err("The signing key does not match the configured release public key".into());
+    let public = trusted_release_key()?.ok_or("The release has no bundled public key")?;
+    if key.verifying_key() != public {
+        return Err("The signing key does not match the bundled release public key".into());
     }
 
     let package = Path::new(&path);

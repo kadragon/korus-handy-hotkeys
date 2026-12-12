@@ -12,6 +12,8 @@ mod tips;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+mod updates;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]

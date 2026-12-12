@@ -3,6 +3,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !include LogicLib.nsh
+!include FileFunc.nsh
 
 !ifndef APP_ID
 !define APP_ID "KorusHandyHotkeys"
@@ -39,9 +40,42 @@ UninstPage instfiles
   ${EndIf}
 !macroend
 
+Function WaitForHelper
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} "$0" "/WAITPID=" $1
+  ${If} ${Errors}
+    ClearErrors
+    Return
+  ${EndIf}
+  System::Call 'kernel32::OpenProcess(i 0x00100000, i 0, i r1) p.r2 ?e'
+  Pop $3
+  ${If} $2 == 0
+    ${If} $3 == 87
+      Goto helper_stopped
+    ${EndIf}
+    Goto wait_failed
+  ${EndIf}
+  System::Call 'kernel32::WaitForSingleObject(p r2, i 30000) i.r3'
+  System::Call 'kernel32::CloseHandle(p r2)'
+  ${If} $3 != 0
+    Goto wait_failed
+  ${EndIf}
+helper_stopped:
+  System::Call 'user32::GetSystemMetrics(i 8192) i.r3'
+  ${If} $3 == 0
+    Return
+  ${EndIf}
+wait_failed:
+  MessageBox MB_ICONEXCLAMATION "The tray helper did not stop. Try again after it exits." /SD IDOK
+  SetErrorLevel 2
+  Abort
+FunctionEnd
+
 Section "Install"
   SetShellVarContext current
   SetRegView 64
+  Call WaitForHelper
   !insertmacro RequireStopped
   ClearErrors
   InitPluginsDir
