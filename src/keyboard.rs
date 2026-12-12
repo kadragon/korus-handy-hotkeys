@@ -6,16 +6,17 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
-    LLKHF_EXTENDED, LLKHF_UP, MSG, SetWindowsHookExW, WH_KEYBOARD_LL,
+    LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MSG, SetWindowsHookExW, WH_KEYBOARD_LL,
 };
 use windows::core::{Error, Owned, Result};
 
 struct HookState {
-    held: HeldShortcut<ForegroundDocument>,
+    held: HeldShortcut,
     sender: SyncSender<(ActionId, ForegroundDocument)>,
 }
 
@@ -80,8 +81,13 @@ unsafe extern "system" fn keyboard_event(code: i32, word: WPARAM, pointer: LPARA
                         state
                             .held
                             .update(down, alt_only, capture_foreground(), |document| {
-                                document.is_handy()
-                                    && state.sender.try_send((action, document)).is_ok()
+                                if !document.is_handy() || capture_foreground() != Some(document) {
+                                    return false;
+                                }
+                                if mask_alt_menu() {
+                                    let _ = state.sender.try_send((action, document));
+                                }
+                                true
                             })
                     })
                 })
@@ -95,7 +101,30 @@ unsafe extern "system" fn keyboard_event(code: i32, word: WPARAM, pointer: LPARA
 }
 
 fn action_for_event(event: &KBDLLHOOKSTRUCT) -> Option<ActionId> {
+    if event.flags.contains(LLKHF_INJECTED) {
+        return None;
+    }
     physical_action(event.scanCode, event.flags.contains(LLKHF_EXTENDED))
+}
+
+fn mask_alt_menu() -> bool {
+    let inputs = alt_menu_mask();
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
+}
+
+fn alt_menu_mask() -> [INPUT; 2] {
+    // Windows treats Alt-down/up without an intervening key as a menu tap. Use an unassigned VK.
+    const UNASSIGNED_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xe8);
+    [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP].map(|flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: UNASSIGNED_KEY,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    })
 }
 
 #[cfg(test)]
@@ -117,5 +146,23 @@ mod tests {
                 Some(ActionId::DocumentInformation)
             );
         }
+    }
+
+    #[test]
+    fn ignores_injected_alt_i_and_masks_menu_with_an_unassigned_key_pair() {
+        let injected = KBDLLHOOKSTRUCT {
+            scanCode: 0x17,
+            flags: LLKHF_ALTDOWN | LLKHF_INJECTED,
+            ..Default::default()
+        };
+        assert_eq!(action_for_event(&injected), None);
+        let [down, up] = alt_menu_mask();
+        assert_eq!(down.r#type, INPUT_KEYBOARD);
+        assert_eq!(up.r#type, INPUT_KEYBOARD);
+        let (down, up) = unsafe { (down.Anonymous.ki, up.Anonymous.ki) };
+        assert_eq!(down.wVk, VIRTUAL_KEY(0xe8));
+        assert_eq!(up.wVk, down.wVk);
+        assert_eq!(down.dwFlags, KEYBD_EVENT_FLAGS(0));
+        assert_eq!(up.dwFlags, KEYEVENTF_KEYUP);
     }
 }

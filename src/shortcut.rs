@@ -5,22 +5,22 @@ pub(crate) fn physical_action(scan: u32, extended: bool) -> Option<ActionId> {
 }
 
 #[derive(Default)]
-pub(crate) enum HeldShortcut<Window> {
+pub(crate) enum HeldShortcut {
     #[default]
     Released,
     PassedThrough,
-    Captured(Window),
+    Captured,
 }
 
-impl<Window: Copy + Eq> HeldShortcut<Window> {
-    pub(crate) fn update(
+impl HeldShortcut {
+    pub(crate) fn update<Window>(
         &mut self,
         down: bool,
         modifiers_match: bool,
         foreground: Option<Window>,
         dispatch: impl FnOnce(Window) -> bool,
     ) -> bool {
-        let owned = matches!(*self, Self::Captured(document) if Some(document) == foreground);
+        let owned = matches!(*self, Self::Captured);
         if !down {
             *self = Self::Released;
             return owned;
@@ -30,7 +30,7 @@ impl<Window: Copy + Eq> HeldShortcut<Window> {
             && let Some(document) = foreground
             && dispatch(document)
         {
-            *self = Self::Captured(document);
+            *self = Self::Captured;
             return true;
         }
         if !owned {
@@ -70,24 +70,32 @@ mod tests {
     }
 
     #[test]
-    fn changing_focus_forfeits_the_press_without_retargeting() {
+    fn captured_press_does_not_leak_into_a_dialog_or_retarget() {
         let mut state = HeldShortcut::default();
         assert!(state.update(true, true, Some((1, 1)), |_| true));
         for candidate in [Some((1, 2)), None, Some((2, 1)), Some((1, 1))] {
-            assert!(!state.update(true, true, candidate, |_| panic!("retargeted")));
+            assert!(state.update(true, true, candidate, |_| panic!("retargeted")));
         }
-        assert!(!state.update(false, false, Some((1, 1)), |_| panic!("released")));
+        assert!(state.update(false, false, None::<(u8, u8)>, |_| panic!("released")));
     }
 
     #[test]
-    fn passes_first_unmatched_press_and_drops_busy_requests_without_retry() {
+    fn passes_first_unmatched_press_without_reinterpreting_repeats() {
         let mut state = HeldShortcut::default();
         assert!(!state.update(true, false, Some(1), |_| panic!("wrong modifiers")));
         assert!(!state.update(true, true, Some(1), |_| panic!("already held")));
         assert!(!state.update(false, false, Some(1), |_| panic!("released")));
-        assert!(!state.update(true, true, None, |_| panic!("no foreground document")));
-        assert!(!state.update(false, false, None, |_| panic!("released")));
+        assert!(!state.update(true, true, None::<u8>, |_| panic!("no foreground document")));
+        assert!(!state.update(false, false, None::<u8>, |_| panic!("released")));
         assert!(!state.update(true, true, Some(1), |_| false));
         assert!(!state.update(true, true, Some(1), |_| panic!("retried")));
+    }
+
+    #[test]
+    fn claimed_press_stays_consumed_even_when_dispatch_is_busy() {
+        let mut state = HeldShortcut::default();
+        assert!(state.update(true, true, Some(1), |_| true));
+        assert!(state.update(true, true, Some(1), |_| panic!("retried")));
+        assert!(state.update(false, false, Some(1), |_| panic!("released")));
     }
 }
