@@ -1,11 +1,16 @@
 [package]
 name = "korus-handy-hotkeys"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 publish = false
 
 [dependencies]
+ed25519-dalek = "2.2"
+hex = "0.4"
+semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 toml = "0.9"
 
 [target.'cfg(windows)'.dependencies]
