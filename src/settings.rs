@@ -5,10 +5,13 @@ use crate::{
 };
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
@@ -17,10 +20,11 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GetMessageW, GetWindowTextW, HMENU, IsDialogMessageW, IsWindow, MSG,
-    PostQuitMessage, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WNDCLASSW, WS_CAPTION,
-    WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    DispatchMessageW, GetMessageW, GetWindowTextW, HMENU, IDYES, IsDialogMessageW, IsWindow,
+    MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassW,
+    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
 
@@ -40,7 +44,7 @@ struct Editor {
     warning: HWND,
     status: HWND,
     path: PathBuf,
-    saved: Option<String>,
+    saved: Option<Vec<u8>>,
     mapping: Mapping,
 }
 
@@ -88,11 +92,12 @@ pub(crate) fn open(owner: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
 }
 
 fn initialize(window: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
-    let saved = read_settings_file(&path)?;
-    let mapping = saved
-        .as_deref()
-        .and_then(|text| Mapping::parse(text).ok())
-        .unwrap_or(mapping);
+    let saved = read_settings_file(&path, |path| File::open(path))?.map(|(bytes, _)| bytes);
+    let stored = saved.as_deref().map(parse_mapping).transpose();
+    let (mapping, error) = match stored {
+        Ok(stored) => (stored.unwrap_or(mapping), None),
+        Err(error) => (mapping, Some(error)),
+    };
     child(
         window,
         w!("STATIC"),
@@ -107,7 +112,7 @@ fn initialize(window: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
         w!(""),
         [132, 12, 321, 240],
         ACTION,
-        WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+        WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
     )?;
     for item in ActionId::ALL {
         let label = HSTRING::from(item.label());
@@ -206,6 +211,9 @@ fn initialize(window: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
         mapping,
     };
     editor.display()?;
+    if let Some(error) = error {
+        editor.set_status(&invalid_source(error).to_string());
+    }
     EDITOR.set(Some(editor));
     let _ = unsafe { ShowWindow(window, SW_SHOW) };
     Ok(())
@@ -357,24 +365,41 @@ impl Editor {
         Ok(mapping)
     }
 
-    fn commit(&mut self, mapping: Mapping) -> io::Result<String> {
-        let current = read_settings_file(&self.path)?;
-        if current != self.saved {
-            if let Some(mapping) = current
-                .as_deref()
-                .and_then(|text| Mapping::parse(text).ok())
-            {
+    fn commit(&mut self, mapping: Mapping, replace_invalid: bool) -> io::Result<String> {
+        let (text, temporary) = prepare_mapping(&self.path, &mapping)?;
+        let current = read_settings_file(&self.path, |path| {
+            OpenOptions::new()
+                .read(true)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+                .open(path)
+        })?;
+        let bytes = current.as_ref().map(|(bytes, _)| bytes.as_slice());
+        if bytes != self.saved.as_deref() {
+            let stored = bytes.map(parse_mapping).transpose().map_err(invalid_source);
+            self.saved = current.map(|(bytes, _)| bytes);
+            if let Some(mapping) = stored? {
                 self.mapping = mapping;
                 self.display().map_err(io::Error::other)?;
             }
-            self.saved = current;
             return Err(io::Error::other(
                 "The settings file changed outside this window. Review the latest values before applying.",
             ));
         }
-        let text = save_mapping(&self.path, &mapping)?;
-        apply_settings(text.clone(), mapping.clone());
-        self.saved = Some(text);
+        if !replace_invalid && let Some(Err(error)) = bytes.map(parse_mapping) {
+            return Err(invalid_source(error));
+        }
+        let destination_existed = current.is_some();
+        // MoveFileEx cannot replace this open destination even with delete sharing.
+        drop(current);
+        if destination_existed {
+            temporary.persist(&self.path).map_err(|error| error.error)?;
+        } else {
+            temporary
+                .persist_noclobber(&self.path)
+                .map_err(|error| error.error)?;
+        }
+        self.saved = Some(text.as_bytes().to_vec());
+        apply_settings(text, mapping.clone());
         self.mapping = mapping;
         self.display().map_err(io::Error::other)?;
         Ok("Settings applied.".into())
@@ -390,6 +415,34 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
     } else {
         None
     };
+    let imported = if command == IMPORT {
+        path.as_deref().map(load_mapping).transpose()?
+    } else {
+        None
+    };
+    if let Some(mapping) = &imported {
+        let changes = EDITOR.with_borrow(|slot| {
+            let editor = slot.as_ref().expect("open editor");
+            immediate_changes(&editor.mapping, mapping)
+        });
+        if !changes.is_empty() {
+            let text = HSTRING::from(format!(
+                "These shortcuts may take effect immediately in HANDY:\n\n{}\n\nApply the imported settings?",
+                changes.join("\n")
+            ));
+            let confirmed = unsafe {
+                MessageBoxW(
+                    Some(window),
+                    &text,
+                    w!("Review imported shortcuts"),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                )
+            } == IDYES;
+            if !confirmed {
+                return Ok("Import canceled.".into());
+            }
+        }
+    }
     EDITOR.with_borrow_mut(|slot| {
         let editor = slot.as_mut().expect("open editor");
         let mapping = match (command, path) {
@@ -406,28 +459,69 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
                 save_mapping(&path, &editor.read()?)?;
                 return Ok("Exported TOML settings.".into());
             }
-            (IMPORT, Some(path)) => load_mapping(&path)?,
+            (IMPORT, _) => imported.expect("accepted import"),
             (RESET, _) => Mapping::default(),
             _ => editor.read()?,
         };
-        editor.commit(mapping)
+        editor.commit(mapping, command != APPLY)
     })
 }
 
+fn immediate_changes(previous: &Mapping, imported: &Mapping) -> Vec<String> {
+    ActionId::ALL
+        .iter()
+        .filter_map(|&action| {
+            let binding = imported.binding(action);
+            let key = binding.key.filter(|_| {
+                binding.enabled
+                    && action.may_take_effect_immediately()
+                    && binding != previous.binding(action)
+            })?;
+            Some(format!("{} ({})", action.label(), String::from(key)))
+        })
+        .collect()
+}
+
 fn load_mapping(path: &Path) -> io::Result<Mapping> {
-    let text = std::fs::read_to_string(path)?;
-    Mapping::parse(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    parse_mapping(&std::fs::read(path)?)
 }
 
-fn read_settings_file(path: &Path) -> io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+fn invalid_source(error: io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Invalid settings file. Repair it, Reset or Import. {error}"),
+    )
 }
 
-fn save_mapping(path: &Path, mapping: &Mapping) -> io::Result<String> {
+fn parse_mapping(bytes: &[u8]) -> io::Result<Mapping> {
+    let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+    Mapping::parse(text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn read_settings_file(
+    path: &Path,
+    open: impl FnOnce(&Path) -> io::Result<File>,
+) -> io::Result<Option<(Vec<u8>, File)>> {
+    let mut opened = match open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    opened.read_to_end(&mut bytes)?;
+    Ok(Some((bytes, opened)))
+}
+
+fn save_mapping(path: &Path, mapping: &Mapping) -> io::Result<()> {
+    let (_text, temporary) = prepare_mapping(path, mapping)?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn prepare_mapping(
+    path: &Path,
+    mapping: &Mapping,
+) -> io::Result<(String, tempfile::NamedTempFile)> {
     let text = toml::to_string(mapping).map_err(io::Error::other)?;
     let parent = path
         .parent()
@@ -435,8 +529,7 @@ fn save_mapping(path: &Path, mapping: &Mapping) -> io::Result<String> {
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(text.as_bytes())?;
     temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    Ok(text)
+    Ok((text, temporary))
 }
 
 fn pick_toml(owner: HWND, save: bool) -> io::Result<Option<PathBuf>> {

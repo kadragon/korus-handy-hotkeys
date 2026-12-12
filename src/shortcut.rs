@@ -42,8 +42,10 @@ mod tests {
 
     #[test]
     fn tab_function_keys_and_extended_keys_are_not_physical_letters() {
-        assert_eq!(AltLetter::from_scan(0x0f, false), None); // Tab
-        assert_eq!(AltLetter::from_scan(0x3e, false), None); // F4
+        const SCAN_TAB: u32 = 0x0f;
+        const SCAN_F4: u32 = 0x3e;
+        assert_eq!(AltLetter::from_scan(SCAN_TAB, false), None);
+        assert_eq!(AltLetter::from_scan(SCAN_F4, false), None);
         assert_eq!(AltLetter::from_scan(0x17, true), None);
         assert_eq!(AltLetter::from_scan(0x17, false), Some(AltLetter::DEFAULT));
     }
