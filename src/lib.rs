@@ -2,6 +2,8 @@
 mod config;
 #[cfg(windows)]
 mod keyboard;
+#[cfg(windows)]
+mod settings;
 #[cfg(any(windows, test))]
 mod shortcut;
 #[cfg(windows)]
