@@ -421,26 +421,22 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
         None
     };
     if let Some(mapping) = &imported {
-        let changes = EDITOR.with_borrow(|slot| {
-            let editor = slot.as_ref().expect("open editor");
-            immediate_changes(&editor.mapping, mapping)
-        });
-        if !changes.is_empty() {
-            let text = HSTRING::from(format!(
-                "These shortcuts may take effect immediately in HANDY:\n\n{}\n\nApply the imported settings?",
-                changes.join("\n")
-            ));
-            let confirmed = unsafe {
-                MessageBoxW(
-                    Some(window),
-                    &text,
-                    w!("Review imported shortcuts"),
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                )
-            } == IDYES;
-            if !confirmed {
-                return Ok("Import canceled.".into());
-            }
+        let shortcuts = immediate_shortcuts(mapping);
+        let mut text = String::from("Replace all shortcut settings with this TOML file?");
+        if !shortcuts.is_empty() {
+            text.push_str("\n\nThese enabled shortcuts may take effect immediately in HANDY:\n\n");
+            text.push_str(&shortcuts.join("\n"));
+        }
+        let confirmed = unsafe {
+            MessageBoxW(
+                Some(window),
+                &HSTRING::from(text),
+                w!("Review imported shortcuts"),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            )
+        } == IDYES;
+        if !confirmed {
+            return Ok("Import canceled.".into());
         }
     }
     EDITOR.with_borrow_mut(|slot| {
@@ -467,16 +463,14 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
     })
 }
 
-fn immediate_changes(previous: &Mapping, imported: &Mapping) -> Vec<String> {
+fn immediate_shortcuts(imported: &Mapping) -> Vec<String> {
     ActionId::ALL
         .iter()
         .filter_map(|&action| {
             let binding = imported.binding(action);
-            let key = binding.key.filter(|_| {
-                binding.enabled
-                    && action.may_take_effect_immediately()
-                    && binding != previous.binding(action)
-            })?;
+            let key = binding
+                .key
+                .filter(|_| binding.enabled && action.may_take_effect_immediately())?;
             Some(format!("{} ({})", action.label(), String::from(key)))
         })
         .collect()
