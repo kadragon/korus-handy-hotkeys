@@ -1,7 +1,7 @@
 use crate::ActionId;
-use crate::config::AltLetter;
-use crate::shortcut::{HeldShortcut, physical_action};
-use crate::windows::{ForegroundDocument, capture_foreground, invoke_information};
+use crate::config::{AltLetter, Mapping};
+use crate::shortcut::HeldShortcut;
+use crate::windows::{ForegroundDocument, capture_foreground, invoke_action};
 use std::cell::RefCell;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -21,15 +21,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, Owned, Result};
 
 struct HookState {
-    held: HeldShortcut,
-    held_binding: Option<AltLetter>,
-    shared: Arc<Mutex<Binding>>,
+    held: [HeldShortcut; 26],
+    shared: Arc<Mutex<Bindings>>,
     sender: SyncSender<(ActionId, ForegroundDocument, usize)>,
 }
 
-#[derive(Clone, Copy)]
-struct Binding {
-    key: Option<AltLetter>,
+#[derive(Default)]
+struct Bindings {
+    actions: [Option<ActionId>; 26],
     revision: usize,
 }
 
@@ -39,8 +38,8 @@ thread_local! {
 
 /// Listens for the verified physical Alt+I chord on the current Windows desktop.
 pub fn run_direct_shortcuts() -> Result<()> {
-    let _listener = install(Arc::new(Mutex::new(Binding {
-        key: Some(AltLetter::DEFAULT),
+    let _listener = install(Arc::new(Mutex::new(Bindings {
+        actions: Mapping::default().active(),
         revision: 0,
     })))?;
     message_loop()
@@ -57,17 +56,14 @@ impl Drop for Hook {
 }
 
 pub(crate) struct KeyboardListener {
-    shared: Arc<Mutex<Binding>>,
+    shared: Arc<Mutex<Bindings>>,
     thread: Option<JoinHandle<()>>,
     thread_id: u32,
 }
 
 impl KeyboardListener {
     pub(crate) fn start() -> Result<Self> {
-        let shared = Arc::new(Mutex::new(Binding {
-            key: None,
-            revision: 0,
-        }));
+        let shared = Arc::new(Mutex::new(Bindings::default()));
         let hook_binding = Arc::clone(&shared);
         let (started, ready) = sync_channel(1);
         let thread = std::thread::Builder::new()
@@ -96,11 +92,12 @@ impl KeyboardListener {
         })
     }
 
-    pub(crate) fn set_binding(&self, binding: Option<AltLetter>) {
+    pub(crate) fn set_bindings(&self, mapping: Option<&Mapping>) {
+        let actions = mapping.map_or([None; 26], Mapping::active);
         if let Ok(mut current) = self.shared.lock()
-            && current.key != binding
+            && current.actions != actions
         {
-            current.key = binding;
+            current.actions = actions;
             current.revision = current.revision.wrapping_add(1);
         }
     }
@@ -108,7 +105,7 @@ impl KeyboardListener {
 
 impl Drop for KeyboardListener {
     fn drop(&mut self) {
-        self.set_binding(None);
+        self.set_bindings(None);
         let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -116,7 +113,7 @@ impl Drop for KeyboardListener {
     }
 }
 
-fn install(shared: Arc<Mutex<Binding>>) -> Result<Hook> {
+fn install(shared: Arc<Mutex<Bindings>>) -> Result<Hook> {
     let (sender, receiver) = sync_channel(0);
     let worker_binding = Arc::clone(&shared);
     let module = unsafe { GetModuleHandleW(None)? };
@@ -130,20 +127,15 @@ fn install(shared: Arc<Mutex<Binding>>) -> Result<Hook> {
     };
     std::thread::spawn(move || {
         while let Ok((action, document, issued)) = receiver.recv() {
-            match action {
-                ActionId::DocumentInformation => {
-                    invoke_information(document, &|| {
-                        worker_binding.try_lock().is_ok_and(|current| {
-                            current.key.is_some() && current.revision == issued
-                        })
-                    });
-                }
-            }
+            invoke_action(document, action, &|| {
+                worker_binding
+                    .try_lock()
+                    .is_ok_and(|current| current.revision == issued)
+            });
         }
     });
     HOOK_STATE.set(Some(HookState {
-        held: HeldShortcut::default(),
-        held_binding: None,
+        held: std::array::from_fn(|_| HeldShortcut::default()),
         shared,
         sender,
     }));
@@ -170,32 +162,33 @@ unsafe extern "system" fn keyboard_event(code: i32, word: WPARAM, pointer: LPARA
         let consumed = HOOK_STATE.with(|slot| {
             slot.try_borrow_mut().is_ok_and(|mut state| {
                 state.as_mut().is_some_and(|state| {
-                    let configured = state.shared.try_lock().ok().map(|current| *current);
-                    let binding = state
-                        .held_binding
-                        .or(configured.and_then(|current| current.key));
-                    let Some(action) = action_for_event(event, binding) else {
+                    let Some(key) = letter_for_event(event) else {
                         return false;
                     };
+                    let held = &mut state.held[key.index()];
                     let down = !event.flags.contains(LLKHF_UP);
-                    state.held_binding = binding.filter(|_| down);
                     let alt_only = event.flags.contains(LLKHF_ALTDOWN)
                         && [VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN]
                             .iter()
                             .all(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) >= 0 });
-                    state
-                        .held
-                        .update(down, alt_only, capture_foreground(), |document| {
-                            if !document.is_handy() || capture_foreground() != Some(document) {
-                                return false;
-                            }
-                            if mask_alt_menu()
-                                && let Some(current) = configured
-                            {
-                                let _ = state.sender.try_send((action, document, current.revision));
-                            }
-                            true
-                        })
+                    let configured = state.shared.try_lock().ok().and_then(|current| {
+                        Some((current.actions[key.index()]?, current.revision))
+                    });
+                    let eligible = down && alt_only && matches!(*held, HeldShortcut::Released);
+                    let foreground = configured
+                        .filter(|_| eligible)
+                        .and_then(|_| capture_foreground());
+                    held.update(down, alt_only, foreground, |document| {
+                        if !document.is_handy() || capture_foreground() != Some(document) {
+                            return false;
+                        }
+                        if mask_alt_menu()
+                            && let Some((action, revision)) = configured
+                        {
+                            let _ = state.sender.try_send((action, document, revision));
+                        }
+                        true
+                    })
                 })
             })
         });
@@ -206,15 +199,11 @@ unsafe extern "system" fn keyboard_event(code: i32, word: WPARAM, pointer: LPARA
     unsafe { CallNextHookEx(None, code, word, pointer) }
 }
 
-fn action_for_event(event: &KBDLLHOOKSTRUCT, binding: Option<AltLetter>) -> Option<ActionId> {
+fn letter_for_event(event: &KBDLLHOOKSTRUCT) -> Option<AltLetter> {
     if event.flags.contains(LLKHF_INJECTED) {
         return None;
     }
-    physical_action(
-        event.scanCode,
-        event.flags.contains(LLKHF_EXTENDED),
-        binding,
-    )
+    AltLetter::from_scan(event.scanCode, event.flags.contains(LLKHF_EXTENDED))
 }
 
 fn mask_alt_menu() -> bool {
@@ -251,10 +240,7 @@ mod tests {
                 flags: LLKHF_ALTDOWN,
                 ..Default::default()
             };
-            assert_eq!(
-                action_for_event(&event, Some(AltLetter::DEFAULT)),
-                Some(ActionId::DocumentInformation)
-            );
+            assert_eq!(letter_for_event(&event), Some(AltLetter::DEFAULT));
         }
     }
 
@@ -265,7 +251,7 @@ mod tests {
             flags: LLKHF_ALTDOWN | LLKHF_INJECTED,
             ..Default::default()
         };
-        assert_eq!(action_for_event(&injected, Some(AltLetter::DEFAULT)), None);
+        assert_eq!(letter_for_event(&injected), None);
         let [down, up] = alt_menu_mask();
         assert_eq!(down.r#type, INPUT_KEYBOARD);
         assert_eq!(up.r#type, INPUT_KEYBOARD);

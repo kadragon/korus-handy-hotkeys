@@ -1,4 +1,6 @@
+use crate::ActionId;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const LETTER_SCANS: [u32; 26] = [
     0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19,
@@ -12,8 +14,16 @@ pub(crate) struct AltLetter(u8);
 impl AltLetter {
     pub(crate) const DEFAULT: Self = Self(b'I');
 
-    pub(crate) fn scan(self) -> u32 {
-        LETTER_SCANS[usize::from(self.0 - b'A')]
+    pub(crate) fn index(self) -> usize {
+        usize::from(self.0 - b'A')
+    }
+
+    pub(crate) fn from_scan(scan: u32, extended: bool) -> Option<Self> {
+        if extended {
+            return None;
+        }
+        let index = LETTER_SCANS.iter().position(|&letter| letter == scan)?;
+        Some(Self(b'A' + index as u8))
     }
 }
 
@@ -37,35 +47,104 @@ impl From<AltLetter> for String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Mapping {
-    pub(crate) document_information: AltLetter,
-    #[serde(default = "enabled_by_default")]
+pub(crate) struct Binding {
+    pub(crate) key: Option<AltLetter>,
+    #[serde(default)]
     pub(crate) enabled: bool,
 }
 
-fn enabled_by_default() -> bool {
-    true
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Mapping {
+    actions: BTreeMap<ActionId, Binding>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileMapping {
+    actions: Option<BTreeMap<ActionId, Binding>>,
+    document_information: Option<AltLetter>,
+    enabled: Option<bool>,
 }
 
 impl Default for Mapping {
     fn default() -> Self {
         Self {
-            document_information: AltLetter::DEFAULT,
-            enabled: true,
+            actions: BTreeMap::from([(
+                ActionId::DocumentInformation,
+                Binding {
+                    key: Some(AltLetter::DEFAULT),
+                    enabled: true,
+                },
+            )]),
         }
     }
 }
 
 impl Mapping {
-    pub(crate) fn active(self, paused: bool) -> Option<AltLetter> {
-        (self.enabled && !paused).then_some(self.document_information)
+    pub(crate) fn binding(&self, action: ActionId) -> Binding {
+        self.actions.get(&action).copied().unwrap_or_default()
     }
 
-    pub(crate) fn apply(&mut self, text: &str) -> Result<(), toml::de::Error> {
-        *self = toml::from_str(text)?;
+    pub(crate) fn replace(&mut self, action: ActionId, binding: Binding) -> Result<(), String> {
+        let mut next = self.clone();
+        if binding == Binding::default() {
+            next.actions.remove(&action);
+        } else {
+            next.actions.insert(action, binding);
+        }
+        *self = next.validate()?;
         Ok(())
+    }
+
+    pub(crate) fn active(&self) -> [Option<ActionId>; 26] {
+        let mut active = [None; 26];
+        for (&action, binding) in &self.actions {
+            if let Some(key) = binding.key.filter(|_| binding.enabled) {
+                active[key.index()] = Some(action);
+            }
+        }
+        active
+    }
+
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        let file: FileMapping = toml::from_str(text).map_err(|error| error.to_string())?;
+        match (file.actions, file.document_information, file.enabled) {
+            (Some(actions), None, None) => Self { actions }.validate(),
+            (None, Some(key), enabled) => Ok(Self {
+                actions: BTreeMap::from([(
+                    ActionId::DocumentInformation,
+                    Binding {
+                        key: Some(key),
+                        enabled: enabled.unwrap_or(true),
+                    },
+                )]),
+            }),
+            _ => Err("Use an [actions] table or the original document_information setting.".into()),
+        }
+    }
+
+    fn validate(self) -> Result<Self, String> {
+        let mut assigned: [Option<ActionId>; 26] = [None; 26];
+        for (&action, binding) in &self.actions {
+            if let Some(key) = binding.key {
+                if let Some(other) = assigned[key.index()].replace(action) {
+                    return Err(format!(
+                        "{} is assigned to both {} and {}.",
+                        String::from(key),
+                        other.label(),
+                        action.label()
+                    ));
+                }
+            } else if binding.enabled {
+                return Err(format!(
+                    "{} needs an Alt+Letter shortcut to be enabled.",
+                    action.label()
+                ));
+            }
+        }
+        Ok(self)
     }
 }
 
@@ -75,31 +154,70 @@ mod tests {
 
     #[test]
     fn round_trips_the_active_binding_and_disabled_setting() {
-        let mut mapping = Mapping::default();
-        mapping
-            .apply("document_information = 'alt+j'\nenabled = false")
-            .unwrap();
-        assert_eq!(mapping.document_information.scan(), 0x24);
-        assert_eq!(mapping.active(false), None);
+        let mapping = Mapping::parse("document_information = 'alt+j'\nenabled = false").unwrap();
         assert_eq!(
-            toml::from_str::<Mapping>(&toml::to_string(&mapping).unwrap()).unwrap(),
+            mapping.binding(ActionId::DocumentInformation).key,
+            AltLetter::from_scan(0x24, false)
+        );
+        assert_eq!(mapping.active(), [None; 26]);
+        assert_eq!(
+            Mapping::parse(&toml::to_string(&mapping).unwrap()).unwrap(),
             mapping
         );
     }
 
     #[test]
     fn rejects_reserved_and_duplicate_assignments_without_replacing_the_active_mapping() {
-        let mut mapping = Mapping::default();
-        mapping.apply("document_information = 'Alt+K'").unwrap();
         for invalid in [
             "",
             "document_information = 'Alt+Tab'",
             "document_information = 'Alt+F4'",
             "document_information = 'Alt+K'\ndocument_information = 'Alt+I'",
+            "[actions.approve]\nenabled = true",
+            "[actions.approve]\nkey = 'Alt+I'\n[actions.reject]\nkey = 'alt+i'",
         ] {
-            assert!(mapping.apply(invalid).is_err());
-            assert_eq!(String::from(mapping.active(false).unwrap()), "Alt+K");
+            assert!(Mapping::parse(invalid).is_err());
         }
-        assert_eq!(mapping.active(true), None);
+
+        let mut mapping = Mapping::default();
+        let binding = Binding {
+            key: Some(AltLetter::DEFAULT),
+            enabled: false,
+        };
+        let error = mapping.replace(ActionId::Approve, binding).unwrap_err();
+        assert!(error.contains("Alt+I"));
+        assert!(error.contains(ActionId::Approve.label()));
+        assert_eq!(mapping, Mapping::default());
+    }
+
+    #[test]
+    fn explicitly_binds_multiple_actions_without_arming_unconfigured_or_disabled_actions() {
+        let defaults = Mapping::default();
+        for &action in ActionId::ALL {
+            if action != ActionId::DocumentInformation {
+                assert_eq!(defaults.binding(action), Binding::default());
+                assert!(action.may_take_effect_immediately());
+            }
+        }
+        let mapping = Mapping::parse(concat!(
+            "[actions.approve]\nkey = 'Alt+A'\nenabled = true\n",
+            "[actions.receive]\nkey = 'Alt+R'\nenabled = true\n",
+            "[actions.reject]\nkey = 'Alt+J'\n",
+        ))
+        .unwrap();
+        let active = mapping.active();
+        assert_eq!(active[0], Some(ActionId::Approve));
+        assert_eq!(active[17], Some(ActionId::Receive));
+        assert_eq!(active.into_iter().flatten().count(), 2);
+        assert_eq!(
+            Mapping::parse(&toml::to_string(&mapping).unwrap()).unwrap(),
+            mapping
+        );
+        assert_eq!(
+            Mapping::parse(&toml::to_string(&Mapping::parse("[actions]").unwrap()).unwrap())
+                .unwrap()
+                .active(),
+            [None; 26],
+        );
     }
 }

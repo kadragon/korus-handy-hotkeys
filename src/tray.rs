@@ -1,4 +1,4 @@
-use crate::{config::Mapping, keyboard, settings};
+use crate::{ActionId, config::Mapping, keyboard, settings};
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -174,10 +174,12 @@ impl Tray {
     fn reload(&mut self) {
         match fs::read_to_string(&self.config_file) {
             Ok(text) if self.last_read.as_ref() != Some(&text) => {
-                self.config_error = self.mapping.apply(&text).is_err();
-                self.has_valid_mapping |= !self.config_error;
-                self.last_read = Some(text);
-                self.update_binding();
+                if let Ok(mapping) = Mapping::parse(&text) {
+                    self.apply_settings(text, mapping);
+                } else {
+                    self.config_error = true;
+                    self.last_read = Some(text);
+                }
             }
             Ok(_) => {}
             Err(_) => {
@@ -187,13 +189,17 @@ impl Tray {
         }
     }
 
-    fn active_binding(&self) -> Option<crate::config::AltLetter> {
-        self.mapping
-            .active(self.paused || !self.icon_present || !self.has_valid_mapping)
+    fn apply_settings(&mut self, text: String, mapping: Mapping) {
+        self.mapping = mapping;
+        self.last_read = Some(text);
+        self.has_valid_mapping = true;
+        self.config_error = false;
+        self.update_binding();
     }
 
     fn update_binding(&self) {
-        self.keyboard.set_binding(self.active_binding());
+        let active = !self.paused && self.icon_present && self.has_valid_mapping;
+        self.keyboard.set_bindings(active.then_some(&self.mapping));
     }
 
     fn register_icon(&mut self) {
@@ -203,19 +209,35 @@ impl Tray {
     }
 
     fn shortcut_text(&self) -> String {
-        let binding = self.active_binding().map(String::from);
-        let status = binding
-            .as_deref()
-            .unwrap_or(if self.paused { "Paused" } else { "Disabled" });
-        let note = if self.config_error {
-            "\nInvalid configuration. The last valid mapping is retained."
-        } else {
-            ""
-        };
-        format!(
-            "Document information  {status}{note}\n\n{}",
-            self.config_file.display()
-        )
+        let mut lines = Vec::new();
+        if self.paused {
+            lines.push("Paused".into());
+        }
+        if self.config_error {
+            lines.push("Invalid configuration. The last valid mapping is retained.".into());
+        }
+        if self.has_valid_mapping {
+            for &action in ActionId::ALL {
+                let binding = self.mapping.binding(action);
+                if let Some(key) = binding.key {
+                    let status = if binding.enabled { "" } else { " (disabled)" };
+                    let warning = if action.may_take_effect_immediately() {
+                        " (may take effect immediately)"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "{}  {}{status}{warning}",
+                        action.label(),
+                        String::from(key)
+                    ));
+                }
+            }
+        }
+        if lines.is_empty() {
+            lines.push("No shortcuts configured.".into());
+        }
+        format!("{}\n\n{}", lines.join("\n"), self.config_file.display())
     }
 }
 
@@ -288,7 +310,7 @@ fn show_menu(hwnd: HWND) -> Result<()> {
 fn open_settings(hwnd: HWND) -> Result<()> {
     let snapshot = TRAY.with_borrow(|slot| {
         slot.as_ref()
-            .map(|tray| (tray.config_file.clone(), tray.mapping))
+            .map(|tray| (tray.config_file.clone(), tray.mapping.clone()))
     });
     if let Some((path, mapping)) = snapshot {
         settings::open(hwnd, path, mapping)?;
@@ -296,10 +318,10 @@ fn open_settings(hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn reload_settings() {
+pub(crate) fn apply_settings(text: String, mapping: Mapping) {
     TRAY.with_borrow_mut(|slot| {
         if let Some(tray) = slot {
-            tray.reload();
+            tray.apply_settings(text, mapping);
         }
     });
 }

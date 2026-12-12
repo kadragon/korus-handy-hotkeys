@@ -1,4 +1,4 @@
-use super::{Button, DocumentAutomation, OpenResult, request_information, unique_button};
+use super::{ActionId, Button, DocumentAutomation, OpenResult, request_action, unique_button};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
@@ -15,6 +15,7 @@ struct Fixture {
     supports_invoke: bool,
     uncertain: bool,
     invoked: Cell<usize>,
+    expected_action: ActionId,
 }
 
 impl Fixture {
@@ -28,11 +29,15 @@ impl Fixture {
             supports_invoke: true,
             uncertain: false,
             invoked: Cell::new(0),
+            expected_action: ActionId::DocumentInformation,
         }
     }
 
     fn assert_skips(&self) {
-        assert_eq!(request_information(self), OpenResult::Skipped);
+        assert_eq!(
+            request_action(self, self.expected_action),
+            OpenResult::Skipped
+        );
         assert_eq!(self.invoked.get(), 0);
     }
 }
@@ -49,7 +54,8 @@ impl DocumentAutomation for Fixture {
         }
     }
 
-    fn resolve(&self, _window: u8) -> Option<u8> {
+    fn resolve(&self, _window: u8, action: ActionId) -> Option<u8> {
+        assert_eq!(action, self.expected_action);
         unique_button(self.matching_buttons.borrow_mut().pop_front().unwrap())
     }
 
@@ -88,7 +94,10 @@ fn invokes_a_stable_unique_target_once() {
         [DOCUMENT; 3],
         [vec![enabled_button()], vec![enabled_button()]],
     );
-    assert_eq!(request_information(&fixture), OpenResult::Invoked);
+    assert_eq!(
+        request_action(&fixture, ActionId::DocumentInformation),
+        OpenResult::Invoked
+    );
     assert_eq!(fixture.invoked.get(), 1);
 }
 
@@ -157,6 +166,47 @@ fn never_retries_an_uncertain_invocation() {
         [vec![enabled_button()], vec![enabled_button()]],
     );
     fixture.uncertain = true;
-    assert_eq!(request_information(&fixture), OpenResult::Uncertain);
+    assert_eq!(
+        request_action(&fixture, ActionId::DocumentInformation),
+        OpenResult::Uncertain
+    );
     assert_eq!(fixture.invoked.get(), 1);
+}
+
+#[test]
+fn invokes_only_the_action_configured_for_each_synthetic_mode() {
+    for (window, action) in [
+        (2, ActionId::Approve),
+        (3, ActionId::Receive),
+        (4, ActionId::Reject),
+        (5, ActionId::CompleteApproval),
+    ] {
+        let mut fixture = Fixture::new(
+            [Window::Document(window); 3],
+            [vec![enabled_button()], vec![enabled_button()]],
+        );
+        fixture.expected_action = action;
+        assert_eq!(request_action(&fixture, action), OpenResult::Invoked);
+        assert_eq!(fixture.invoked.get(), 1);
+    }
+    let mut fixture = Fixture::new([Window::Document(4)], [vec![]]);
+    fixture.expected_action = ActionId::Approve;
+    fixture.assert_skips();
+}
+
+#[test]
+fn information_alias_is_exact_and_shares_the_unique_button_gate() {
+    let action = ActionId::DocumentInformation;
+    let matching = |labels: &[&str]| {
+        labels
+            .iter()
+            .filter_map(|&label| {
+                (label == action.label() || Some(label) == action.alternate_label())
+                    .then(enabled_button)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(unique_button(matching(&["결재", "결재정보"])), Some(1));
+    assert_eq!(unique_button(matching(&["결재정보 열기"])), None);
+    assert_eq!(unique_button(matching(&[action.label(), "결재정보"])), None);
 }

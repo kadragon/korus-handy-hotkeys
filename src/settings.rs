@@ -1,6 +1,7 @@
 use crate::{
-    config::{AltLetter, Mapping},
-    tray::reload_settings,
+    ActionId,
+    config::{AltLetter, Binding, Mapping},
+    tray::apply_settings,
 };
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -14,11 +15,12 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GetMessageW, GetWindowTextW, HMENU, IsDialogMessageW,
-    IsWindow, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WNDCLASSW,
-    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
+    CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GetMessageW, GetWindowTextW, HMENU, IsDialogMessageW, IsWindow, MSG,
+    PostQuitMessage, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WNDCLASSW, WS_CAPTION,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
 
@@ -28,12 +30,18 @@ const RESET: usize = 102;
 const IMPORT: usize = 103;
 const EXPORT: usize = 104;
 const CLOSE: usize = 105;
+const ACTION: usize = 109;
+const BINDING: usize = 106;
 
 struct Editor {
+    action: HWND,
     binding: HWND,
     enabled: HWND,
+    warning: HWND,
     status: HWND,
     path: PathBuf,
+    saved: Option<String>,
+    mapping: Mapping,
 }
 
 thread_local! {
@@ -64,7 +72,7 @@ pub(crate) fn open(owner: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             490,
-            210,
+            293,
             Some(owner),
             None,
             Some(instance),
@@ -80,11 +88,52 @@ pub(crate) fn open(owner: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
 }
 
 fn initialize(window: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
+    let saved = read_settings_file(&path)?;
+    let mapping = saved
+        .as_deref()
+        .and_then(|text| Mapping::parse(text).ok())
+        .unwrap_or(mapping);
     child(
         window,
         w!("STATIC"),
-        w!("Document information shortcut"),
-        [16, 16, 255, 22],
+        w!("Action"),
+        [16, 16, 115, 22],
+        0,
+        WINDOW_STYLE(0),
+    )?;
+    let action = child(
+        window,
+        w!("COMBOBOX"),
+        w!(""),
+        [132, 12, 321, 240],
+        ACTION,
+        WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+    )?;
+    for item in ActionId::ALL {
+        let label = HSTRING::from(item.label());
+        if unsafe {
+            SendMessageW(
+                action,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(label.as_ptr() as isize)),
+            )
+            .0
+        } < 0
+        {
+            return Err(Error::empty());
+        }
+    }
+    let initial = ActionId::ALL
+        .iter()
+        .position(|item| *item == ActionId::DocumentInformation)
+        .expect("information is in the action catalog");
+    unsafe { SendMessageW(action, CB_SETCURSEL, Some(WPARAM(initial)), None) };
+    child(
+        window,
+        w!("STATIC"),
+        w!("Shortcut (Alt+A–Z)"),
+        [16, 53, 115, 22],
         0,
         WINDOW_STYLE(0),
     )?;
@@ -92,23 +141,33 @@ fn initialize(window: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
         window,
         w!("EDIT"),
         w!(""),
-        [290, 12, 155, 25],
-        106,
+        [132, 49, 155, 25],
+        BINDING,
         WS_TABSTOP,
     )?;
     let enabled = child(
         window,
         w!("BUTTON"),
         w!("Enabled"),
-        [16, 45, 180, 24],
+        [305, 49, 150, 24],
         107,
         WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+    )?;
+    let warning = child(
+        window,
+        w!("STATIC"),
+        w!(""),
+        [16, 83, 435, 36],
+        0,
+        WINDOW_STYLE(0),
     )?;
     child(
         window,
         w!("STATIC"),
-        w!("This action opens a dialog. Apply, Reset and Import take effect immediately."),
-        [16, 77, 435, 35],
+        w!(
+            "Apply before selecting another action. Apply, Reset and Import rewrite shortcuts.toml."
+        ),
+        [16, 119, 435, 38],
         0,
         WINDOW_STYLE(0),
     )?;
@@ -123,7 +182,7 @@ fn initialize(window: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
             window,
             w!("BUTTON"),
             label,
-            [x, 116, 78, 28],
+            [x, 157, 78, 28],
             id,
             WS_TABSTOP,
         )?;
@@ -132,17 +191,21 @@ fn initialize(window: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
         window,
         w!("STATIC"),
         w!(""),
-        [16, 150, 438, 24],
+        [16, 193, 438, 59],
         108,
         WINDOW_STYLE(0),
     )?;
     let editor = Editor {
+        action,
         binding,
         enabled,
+        warning,
         status,
         path,
+        saved,
+        mapping,
     };
-    editor.display(mapping)?;
+    editor.display()?;
     EDITOR.set(Some(editor));
     let _ = unsafe { ShowWindow(window, SW_SHOW) };
     Ok(())
@@ -156,7 +219,7 @@ fn child(
     id: usize,
     style: WINDOW_STYLE,
 ) -> Result<HWND> {
-    let style_ex = if id == 106 {
+    let style_ex = if id == BINDING {
         WS_EX_CLIENTEDGE
     } else {
         WINDOW_EX_STYLE(0)
@@ -209,12 +272,25 @@ unsafe extern "system" fn window_proc(
         let _ = unsafe { DestroyWindow(window) };
         return LRESULT(0);
     }
+    if msg == WM_COMMAND && command == ACTION && word.0 >> 16 == CBN_SELCHANGE as usize {
+        EDITOR.with_borrow(|slot| {
+            if let Some(editor) = slot {
+                let result = editor.display();
+                editor.set_status(
+                    &result
+                        .err()
+                        .map_or_else(String::new, |error| error.to_string()),
+                );
+            }
+        });
+        return LRESULT(0);
+    }
     if msg == WM_COMMAND && matches!(command, APPLY | RESET | IMPORT | EXPORT) {
         let result = apply_command(window, command);
         let text = result.unwrap_or_else(|error| error.to_string());
         EDITOR.with_borrow(|slot| {
             if let Some(editor) = slot {
-                let _ = unsafe { SetWindowTextW(editor.status, &HSTRING::from(text)) };
+                editor.set_status(&text);
             }
         });
         return LRESULT(0);
@@ -223,16 +299,36 @@ unsafe extern "system" fn window_proc(
 }
 
 impl Editor {
-    fn display(&self, mapping: Mapping) -> Result<()> {
+    fn selected(&self) -> ActionId {
+        let index = unsafe { SendMessageW(self.action, CB_GETCURSEL, None, None).0 } as usize;
+        ActionId::ALL
+            .get(index)
+            .copied()
+            .unwrap_or(ActionId::DocumentInformation)
+    }
+
+    fn set_status(&self, text: &str) {
+        let _ = unsafe { SetWindowTextW(self.status, &HSTRING::from(text)) };
+    }
+
+    fn display(&self) -> Result<()> {
+        let action = self.selected();
+        let binding = self.mapping.binding(action);
+        let warning = if action.may_take_effect_immediately() {
+            w!("Unverified action. The command may take effect immediately when invoked.")
+        } else {
+            w!("This action opens the document information dialog.")
+        };
         unsafe {
             SetWindowTextW(
                 self.binding,
-                &HSTRING::from(String::from(mapping.document_information)),
+                &HSTRING::from(binding.key.map_or_else(String::new, String::from)),
             )?;
+            SetWindowTextW(self.warning, warning)?;
             SendMessageW(
                 self.enabled,
                 BM_SETCHECK,
-                Some(WPARAM(usize::from(mapping.enabled))),
+                Some(WPARAM(usize::from(binding.enabled))),
                 None,
             );
         }
@@ -242,55 +338,97 @@ impl Editor {
     fn read(&self) -> io::Result<Mapping> {
         let mut value = [0; 64];
         let length = unsafe { GetWindowTextW(self.binding, &mut value) } as usize;
-        let binding =
-            AltLetter::try_from(String::from_utf16_lossy(&value[..length])).map_err(|error| {
+        let action = self.selected();
+        let value = String::from_utf16_lossy(&value[..length]);
+        let key = (!value.is_empty())
+            .then(|| AltLetter::try_from(value))
+            .transpose()
+            .map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("Document information: {error}"),
+                    format!("{}: {error}", action.label()),
                 )
             })?;
         let enabled = unsafe { SendMessageW(self.enabled, BM_GETCHECK, None, None).0 } == 1;
-        Ok(Mapping {
-            document_information: binding,
-            enabled,
-        })
+        let mut mapping = self.mapping.clone();
+        mapping
+            .replace(action, Binding { key, enabled })
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        Ok(mapping)
+    }
+
+    fn commit(&mut self, mapping: Mapping) -> io::Result<String> {
+        let current = read_settings_file(&self.path)?;
+        if current != self.saved {
+            if let Some(mapping) = current
+                .as_deref()
+                .and_then(|text| Mapping::parse(text).ok())
+            {
+                self.mapping = mapping;
+                self.display().map_err(io::Error::other)?;
+            }
+            self.saved = current;
+            return Err(io::Error::other(
+                "The settings file changed outside this window. Review the latest values before applying.",
+            ));
+        }
+        let text = save_mapping(&self.path, &mapping)?;
+        apply_settings(text.clone(), mapping.clone());
+        self.saved = Some(text);
+        self.mapping = mapping;
+        self.display().map_err(io::Error::other)?;
+        Ok("Settings applied.".into())
     }
 }
 
-fn apply_command(window: HWND, command: usize) -> Result<String> {
-    let read_editor = || EDITOR.with_borrow(|slot| slot.as_ref().expect("open editor").read());
-    let mapping = match command {
-        RESET => Mapping::default(),
-        IMPORT | EXPORT => {
-            let Some(path) = pick_toml(window, command == EXPORT)? else {
-                return Ok(String::new());
-            };
-            if command == IMPORT {
-                load_mapping(&path)?
-            } else {
-                save_mapping(&path, read_editor()?)?;
+fn apply_command(window: HWND, command: usize) -> io::Result<String> {
+    let path = if matches!(command, IMPORT | EXPORT) {
+        let Some(path) = pick_toml(window, command == EXPORT)? else {
+            return Ok(String::new());
+        };
+        Some(path)
+    } else {
+        None
+    };
+    EDITOR.with_borrow_mut(|slot| {
+        let editor = slot.as_mut().expect("open editor");
+        let mapping = match (command, path) {
+            (EXPORT, Some(path)) => {
+                if path == editor.path
+                    || std::fs::canonicalize(&path).is_ok_and(|target| {
+                        std::fs::canonicalize(&editor.path).is_ok_and(|active| target == active)
+                    })
+                {
+                    return Err(io::Error::other(
+                        "Choose an export file outside the active settings path.",
+                    ));
+                }
+                save_mapping(&path, &editor.read()?)?;
                 return Ok("Exported TOML settings.".into());
             }
-        }
-        _ => read_editor()?,
-    };
-    EDITOR.with_borrow(|slot| -> Result<()> {
-        let editor = slot.as_ref().expect("open editor");
-        save_mapping(&editor.path, mapping)?;
-        editor.display(mapping)
-    })?;
-    reload_settings();
-    Ok("Settings applied.".into())
+            (IMPORT, Some(path)) => load_mapping(&path)?,
+            (RESET, _) => Mapping::default(),
+            _ => editor.read()?,
+        };
+        editor.commit(mapping)
+    })
 }
 
 fn load_mapping(path: &Path) -> io::Result<Mapping> {
     let text = std::fs::read_to_string(path)?;
-    toml::from_str(&text)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message()))
+    Mapping::parse(&text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn save_mapping(path: &Path, mapping: Mapping) -> io::Result<()> {
-    let text = toml::to_string(&mapping).map_err(io::Error::other)?;
+fn read_settings_file(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn save_mapping(path: &Path, mapping: &Mapping) -> io::Result<String> {
+    let text = toml::to_string(mapping).map_err(io::Error::other)?;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing settings directory"))?;
@@ -298,10 +436,10 @@ fn save_mapping(path: &Path, mapping: Mapping) -> io::Result<()> {
     temporary.write_all(text.as_bytes())?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    Ok(text)
 }
 
-fn pick_toml(owner: HWND, save: bool) -> Result<Option<PathBuf>> {
+fn pick_toml(owner: HWND, save: bool) -> io::Result<Option<PathBuf>> {
     let mut file = [0; 4096];
     let options = if save {
         OFN_OVERWRITEPROMPT
@@ -330,7 +468,9 @@ fn pick_toml(owner: HWND, save: bool) -> Result<Option<PathBuf>> {
         return if unsafe { CommDlgExtendedError().0 } == 0 {
             Ok(None)
         } else {
-            Err(io::Error::other("The Windows TOML file picker could not open.").into())
+            Err(io::Error::other(
+                "The Windows TOML file picker could not open.",
+            ))
         };
     }
     let end = file
@@ -342,9 +482,10 @@ fn pick_toml(owner: HWND, save: bool) -> Result<Option<PathBuf>> {
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("toml"))
     {
-        return Err(
-            io::Error::new(io::ErrorKind::InvalidInput, "Choose a .toml settings file.").into(),
-        );
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose a .toml settings file.",
+        ));
     }
     Ok(Some(path))
 }
@@ -358,12 +499,11 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let saved = folder.path().join("settings.toml");
         let invalid = folder.path().join("invalid.toml");
-        let mapping = Mapping {
-            document_information: AltLetter::try_from(String::from("Alt+K")).unwrap(),
-            enabled: false,
-        };
-        save_mapping(&saved, Mapping::default()).unwrap();
-        save_mapping(&saved, mapping).unwrap();
+        let mapping = Mapping::parse(
+            "[actions.document_information]\nkey = 'Alt+K'\n[actions.print]\nkey = 'Alt+P'\nenabled = true",
+        ).unwrap();
+        save_mapping(&saved, &Mapping::default()).unwrap();
+        save_mapping(&saved, &mapping).unwrap();
         std::fs::write(&invalid, "document_information = 'Alt+F4'").unwrap();
         assert!(
             load_mapping(&invalid)
