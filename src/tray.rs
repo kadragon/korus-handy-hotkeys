@@ -21,10 +21,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow,
     EVENT_OBJECT_FOCUS, EVENT_SYSTEM_DIALOGSTART, EVENT_SYSTEM_FOREGROUND, GetCursorPos,
-    GetLastActivePopup, GetSystemMetrics, IDI_APPLICATION, LoadIconW, MB_ICONERROR, MB_OK,
-    MESSAGEBOX_STYLE, MF_CHECKED, MF_GRAYED, MF_STRING, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SM_SHUTTINGDOWN, SetForegroundWindow, SetTimer,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
+    GetLastActivePopup, GetSystemMetrics, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
+    LoadIconW, LoadImageW, MB_ICONERROR, MB_OK, MESSAGEBOX_STYLE, MF_CHECKED, MF_GRAYED, MF_STRING,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SM_CXSMICON, SM_CYSMICON, SM_SHUTTINGDOWN, SetForegroundWindow, SetTimer, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
     WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
     WNDCLASSW,
@@ -36,6 +37,8 @@ use winreg::{
 };
 
 const TITLE: PCWSTR = w!("KORUS Handy Hotkeys");
+/// The icon resource embedded by build.rs (assets/app.rc).
+pub(crate) const APP_ICON: PCWSTR = PCWSTR(1 as _);
 const WINDOW_CLASS: PCWSTR = w!("KorusHandyHotkeysTray");
 const ICON_MESSAGE: u32 = WM_APP + 1;
 const CONFIG_TIMER: usize = 1;
@@ -164,11 +167,7 @@ fn create_tray_window() -> Result<HWND> {
 
 fn finish_tray_window(hwnd: HWND, update_failed: bool) {
     if update_failed {
-        message(
-            hwnd,
-            "The prepared update could not be started.",
-            MB_ICONERROR,
-        );
+        message(hwnd, "준비된 업데이트를 시작할 수 없습니다.", MB_ICONERROR);
     }
     let _ = unsafe { DestroyWindow(hwnd) };
 }
@@ -221,6 +220,25 @@ unsafe extern "system" fn focus_changed(
     });
 }
 
+fn tray_icon() -> Result<HICON> {
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
+    let size = |metric| unsafe { GetSystemMetrics(metric) };
+    match unsafe {
+        LoadImageW(
+            Some(instance),
+            APP_ICON,
+            IMAGE_ICON,
+            size(SM_CXSMICON),
+            size(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )
+    } {
+        Ok(icon) => Ok(HICON(icon.0)),
+        // Builds without the resource compiler (non-MSVC) carry no icon resource.
+        Err(_) => unsafe { LoadIconW(None, IDI_APPLICATION) },
+    }
+}
+
 fn lock_instance(path: &Path) -> io::Result<Option<File>> {
     match OpenOptions::new()
         .write(true)
@@ -243,7 +261,7 @@ impl Tray {
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: ICON_MESSAGE,
-            hIcon: unsafe { LoadIconW(None, IDI_APPLICATION)? },
+            hIcon: tray_icon()?,
             ..Default::default()
         };
         for (dst, src) in icon
@@ -309,18 +327,24 @@ impl Tray {
     fn shortcut_text(&self) -> String {
         let mut lines = Vec::new();
         if self.paused {
-            lines.push("Paused".into());
+            lines.push("일시 중지됨".into());
         }
         if self.config_error {
-            lines.push("Invalid configuration. The last valid mapping is retained.".into());
+            lines.push(
+                "설정 파일이 올바르지 않습니다. 마지막으로 정상이던 설정을 계속 사용합니다.".into(),
+            );
         }
         if self.has_valid_mapping {
             for &action in ActionId::ALL {
                 let binding = self.mapping.binding(action);
                 if let Some(key) = binding.key {
-                    let status = if binding.enabled { "" } else { " (disabled)" };
+                    let status = if binding.enabled {
+                        ""
+                    } else {
+                        " (사용 안 함)"
+                    };
                     let warning = if action.may_take_effect_immediately() {
-                        " (may take effect immediately)"
+                        " (바로 실행될 수 있음)"
                     } else {
                         ""
                     };
@@ -333,7 +357,7 @@ impl Tray {
             }
         }
         if lines.is_empty() {
-            lines.push("No shortcuts configured.".into());
+            lines.push("지정된 단축키가 없습니다.".into());
         }
         format!("{}\n\n{}", lines.join("\n"), self.config_file.display())
     }
@@ -348,18 +372,22 @@ fn show_menu(hwnd: HWND) -> Result<()> {
             *menu,
             MF_STRING,
             PAUSE,
-            if paused { w!("Resume") } else { w!("Pause") },
+            if paused {
+                w!("다시 시작")
+            } else {
+                w!("일시 중지")
+            },
         )?;
-        AppendMenuW(*menu, MF_STRING, SHORTCUTS, w!("Current shortcuts"))?;
-        AppendMenuW(*menu, MF_STRING, SETTINGS, w!("Settings"))?;
+        AppendMenuW(*menu, MF_STRING, SHORTCUTS, w!("현재 단축키"))?;
+        AppendMenuW(*menu, MF_STRING, SETTINGS, w!("단축키 설정"))?;
         let flags = match sign_in {
             Some(true) => MF_STRING | MF_CHECKED,
             Some(false) => MF_STRING,
             None => MF_STRING | MF_GRAYED,
         };
-        AppendMenuW(*menu, flags, SIGN_IN, w!("Launch at sign-in"))?;
-        AppendMenuW(*menu, MF_STRING, ABOUT, w!("About"))?;
-        AppendMenuW(*menu, MF_STRING, EXIT, w!("Exit"))?;
+        AppendMenuW(*menu, flags, SIGN_IN, w!("로그인할 때 자동 실행"))?;
+        AppendMenuW(*menu, MF_STRING, ABOUT, w!("프로그램 정보"))?;
+        AppendMenuW(*menu, MF_STRING, EXIT, w!("종료"))?;
     }
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point)? };
@@ -437,7 +465,7 @@ fn message(hwnd: HWND, text: &str, style: MESSAGEBOX_STYLE) {
 
 fn about_text(updates: &Updates) -> String {
     format!(
-        "KORUS Handy Hotkeys {}\n\n{}",
+        "KORUS Handy Hotkeys 버전 {}\n\n{}",
         env!("CARGO_PKG_VERSION"),
         updates.status()
     )
@@ -546,7 +574,7 @@ fn write_login_entry(key: &RegKey, enabled: bool, executable: &Path) -> io::Resu
         if command.encode_utf16().count() > 260 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "The executable path is too long for a sign-in entry",
+                "실행 파일 경로가 너무 길어 자동 실행에 등록할 수 없습니다.",
             ));
         }
         return key.set_value(RUN_VALUE, &command);
@@ -588,7 +616,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let updates = Updates::new(temporary.path());
         let text = about_text(&updates);
-        assert!(text.contains("Local build. Automatic updates are disabled."));
+        assert!(text.contains("로컬 빌드라서 자동 업데이트를 사용하지 않습니다."));
         message(HWND::default(), &text, MB_OK);
     }
 

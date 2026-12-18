@@ -78,7 +78,7 @@ impl UpdateState {
             || self.text.to_owned(),
             |ready| {
                 format!(
-                    "Version {} is ready. Use tray Exit to install it.",
+                    "버전 {} 업데이트가 준비되었습니다. 트레이 메뉴에서 [종료]를 누르면 설치합니다.",
                     ready.version
                 )
             },
@@ -87,7 +87,7 @@ impl UpdateState {
 
     fn begin(&mut self) {
         self.checking = true;
-        self.text = "Checking for updates…";
+        self.text = "업데이트를 확인하는 중입니다…";
     }
 
     fn finish(&mut self, result: CheckResult<ReleaseCheck>) {
@@ -97,11 +97,11 @@ impl UpdateState {
             Ok(ReleaseCheck::Unchanged) => {}
             Ok(ReleaseCheck::Current) => {
                 self.ready = None;
-                self.text = "No newer stable version is available.";
+                self.text = "최신 버전을 사용하고 있습니다.";
             }
             Err(_) => {
                 self.ready = None;
-                self.text = "The update check or verification could not complete.";
+                self.text = "업데이트 확인 또는 검증을 완료하지 못했습니다.";
             }
         }
     }
@@ -131,13 +131,16 @@ impl Updates {
                             installation,
                             current,
                         }),
-                        "Waiting to check for updates.",
+                        "업데이트 확인을 기다리는 중입니다.",
                     )
                 }
-                None => (None, "Automatic updates require the per-user installation."),
+                None => (
+                    None,
+                    "설치 프로그램으로 설치한 경우에만 자동 업데이트를 사용할 수 있습니다.",
+                ),
             },
-            Ok(None) => (None, "Local build. Automatic updates are disabled."),
-            _ => (None, "Automatic updates are disabled for this build."),
+            Ok(None) => (None, "로컬 빌드라서 자동 업데이트를 사용하지 않습니다."),
+            _ => (None, "이 빌드는 자동 업데이트를 사용하지 않습니다."),
         };
         Self {
             config,
@@ -151,7 +154,7 @@ impl Updates {
 
     pub(crate) fn status(&self) -> String {
         self.state.lock().map_or_else(
-            |_| "Update status is unavailable.".into(),
+            |_| "업데이트 상태를 알 수 없습니다.".into(),
             |state| state.status(),
         )
     }
@@ -551,10 +554,10 @@ mod tests {
             ready: None,
         };
         state.begin();
-        assert!(state.status().starts_with("Checking"));
+        assert!(state.status().starts_with("업데이트를 확인하는 중"));
         state.finish(result);
         assert!(!state.checking);
-        assert!(state.status().contains("could not complete"));
+        assert!(state.status().contains("완료하지 못했습니다"));
         assert!(state.take_on_exit(ExitReason::TrayExit).is_none());
     }
 
@@ -570,7 +573,11 @@ mod tests {
             text: "Waiting",
             ready,
         };
-        assert!(state.status().contains("Version 1.1.0 is ready"));
+        assert!(
+            state
+                .status()
+                .contains("버전 1.1.0 업데이트가 준비되었습니다")
+        );
         assert!(state.take_on_exit(ExitReason::Other).is_none());
         let mut ready = state.take_on_exit(ExitReason::TrayExit).unwrap();
         ready

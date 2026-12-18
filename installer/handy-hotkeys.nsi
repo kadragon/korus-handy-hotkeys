@@ -15,6 +15,8 @@ SetCompressor /SOLID lzma
 Var UpdateFromVersion
 
 Name "${APP_NAME}"
+Icon "${__FILEDIR__}\..\assets\app.ico"
+UninstallIcon "${__FILEDIR__}\..\assets\app.ico"
 OutFile "${PACKAGE}"
 InstallDir "$LOCALAPPDATA\Programs\${APP_ID}"
 ShowInstDetails show
