@@ -26,6 +26,7 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CBN_SELCHANGE, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -34,8 +35,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassW,
     SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_KEYDOWN, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CAPTION,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
 
@@ -528,6 +529,7 @@ fn layout(window: HWND, dpi: u32, work: RECT, suggested: Option<RECT>) -> Result
 }
 
 fn pump(window: HWND) -> Result<()> {
+    let status = unsafe { GetDlgItem(Some(window), STATUS as i32)? };
     let mut msg = MSG::default();
     while unsafe { IsWindow(Some(window)) }.as_bool() {
         match unsafe { GetMessageW(&mut msg, None, 0, 0).0 } {
@@ -535,6 +537,13 @@ fn pump(window: HWND) -> Result<()> {
             0 => {
                 unsafe { PostQuitMessage(msg.wParam.0 as i32) };
                 break;
+            }
+            // A multiline edit posts WM_CLOSE on Escape, discarding pending shortcut edits.
+            _ if msg.hwnd == status
+                && msg.message == WM_KEYDOWN
+                && msg.wParam.0 == usize::from(VK_ESCAPE.0) =>
+            {
+                continue;
             }
             _ if !unsafe { IsDialogMessageW(window, &msg) }.as_bool() => unsafe {
                 let _ = TranslateMessage(&msg);
