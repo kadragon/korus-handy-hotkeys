@@ -1,30 +1,40 @@
 use crate::{
     ActionId,
     config::{AltLetter, Binding, Mapping},
-    tray::apply_settings,
+    tips::DpiContext,
+    tray::{APP_ICON, apply_settings},
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW,
+    CreateSolidBrush, DEFAULT_CHARSET, DeleteObject, EndPaint, FW_BOLD, FW_NORMAL, FillRect,
+    GetMonitorInfoW, GetSysColorBrush, HBRUSH, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SetBkMode, SetTextColor, TRANSPARENT,
+};
 use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GetMessageW, GetWindowTextW, HMENU, IDYES, IsDialogMessageW, IsWindow,
-    MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassW,
-    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CBN_SELCHANGE, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetDlgCtrlID, GetDlgItem, GetMessageW,
+    GetWindowTextW, HMENU, IDYES, IsDialogMessageW, IsWindow, LoadIconW, MB_DEFBUTTON2,
+    MB_ICONWARNING, MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassW, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
 
@@ -34,8 +44,251 @@ const RESET: usize = 102;
 const IMPORT: usize = 103;
 const EXPORT: usize = 104;
 const CLOSE: usize = 105;
-const ACTION: usize = 109;
 const BINDING: usize = 106;
+const ENABLED: usize = 107;
+const STATUS: usize = 108;
+const ACTION: usize = 109;
+const HEADING: usize = 110;
+const SUBTITLE: usize = 111;
+const ACTION_LABEL: usize = 112;
+const BINDING_LABEL: usize = 113;
+const HINT: usize = 114;
+const WARNING: usize = 115;
+const NOTE: usize = 116;
+
+// Layout in 96-DPI pixels; scaled by the window's monitor DPI.
+const WIDTH: i32 = 520;
+const HEIGHT: i32 = 388;
+const FOOTER: i32 = 64;
+const FONT: &str = "맑은 고딕";
+const SS_CENTERIMAGE: WINDOW_STYLE = WINDOW_STYLE(0x200);
+const ES_AUTOHSCROLL: WINDOW_STYLE = WINDOW_STYLE(0x80);
+
+struct Control {
+    id: usize,
+    class: PCWSTR,
+    text: PCWSTR,
+    bounds: [i32; 4],
+    style: WINDOW_STYLE,
+}
+
+const fn control(
+    id: usize,
+    class: PCWSTR,
+    text: PCWSTR,
+    bounds: [i32; 4],
+    style: WINDOW_STYLE,
+) -> Control {
+    Control {
+        id,
+        class,
+        text,
+        bounds,
+        style,
+    }
+}
+
+const BUTTON_TOP: i32 = HEIGHT - FOOTER + 16;
+const CONTROLS: [Control; 16] = [
+    control(
+        HEADING,
+        w!("STATIC"),
+        w!("단축키 설정"),
+        [24, 18, 472, 32],
+        WINDOW_STYLE(0),
+    ),
+    control(
+        SUBTITLE,
+        w!("STATIC"),
+        w!("HANDY 문서 창에서 Alt+영문자로 실행할 기능을 지정합니다."),
+        [24, 52, 472, 20],
+        WINDOW_STYLE(0),
+    ),
+    control(
+        ACTION_LABEL,
+        w!("STATIC"),
+        w!("기능"),
+        [24, 92, 80, 28],
+        SS_CENTERIMAGE,
+    ),
+    control(
+        ACTION,
+        w!("COMBOBOX"),
+        w!(""),
+        [112, 92, 384, 320],
+        WINDOW_STYLE(WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32),
+    ),
+    control(
+        BINDING_LABEL,
+        w!("STATIC"),
+        w!("단축키"),
+        [24, 134, 80, 28],
+        SS_CENTERIMAGE,
+    ),
+    control(
+        BINDING,
+        w!("EDIT"),
+        w!(""),
+        [112, 134, 140, 28],
+        WINDOW_STYLE(WS_TABSTOP.0 | ES_AUTOHSCROLL.0),
+    ),
+    control(
+        ENABLED,
+        w!("BUTTON"),
+        w!("사용"),
+        [272, 137, 150, 22],
+        WINDOW_STYLE(WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32),
+    ),
+    control(
+        HINT,
+        w!("STATIC"),
+        w!("예: Alt+I  (Alt+A부터 Alt+Z까지, 비워 두면 지정하지 않음)"),
+        [112, 166, 384, 20],
+        WINDOW_STYLE(0),
+    ),
+    control(
+        WARNING,
+        w!("STATIC"),
+        w!(""),
+        [24, 198, 472, 40],
+        WINDOW_STYLE(0),
+    ),
+    control(
+        NOTE,
+        w!("STATIC"),
+        w!(
+            "다른 기능을 선택하기 전에 [적용]을 누르세요. [적용]·[초기화]·[가져오기]는 shortcuts.toml 파일에 바로 저장됩니다."
+        ),
+        [24, 238, 472, 40],
+        WINDOW_STYLE(0),
+    ),
+    control(
+        STATUS,
+        w!("STATIC"),
+        w!(""),
+        [24, 280, 472, 40],
+        WINDOW_STYLE(0),
+    ),
+    control(
+        IMPORT,
+        w!("BUTTON"),
+        w!("가져오기"),
+        [24, BUTTON_TOP, 88, 32],
+        WS_TABSTOP,
+    ),
+    control(
+        EXPORT,
+        w!("BUTTON"),
+        w!("내보내기"),
+        [120, BUTTON_TOP, 88, 32],
+        WS_TABSTOP,
+    ),
+    control(
+        RESET,
+        w!("BUTTON"),
+        w!("초기화"),
+        [216, BUTTON_TOP, 88, 32],
+        WS_TABSTOP,
+    ),
+    control(
+        APPLY,
+        w!("BUTTON"),
+        w!("적용"),
+        [312, BUTTON_TOP, 88, 32],
+        WS_TABSTOP,
+    ),
+    control(
+        CLOSE,
+        w!("BUTTON"),
+        w!("닫기"),
+        [408, BUTTON_TOP, 88, 32],
+        WS_TABSTOP,
+    ),
+];
+
+#[derive(Clone, Copy)]
+enum Tone {
+    Normal,
+    Muted,
+    Caution,
+    Error,
+    Success,
+}
+
+impl Tone {
+    fn color(self) -> COLORREF {
+        let (red, green, blue) = match self {
+            Self::Normal => (0x1f, 0x1f, 0x1f),
+            Self::Muted => (0x5f, 0x5f, 0x5f),
+            Self::Caution => (0x9d, 0x5d, 0x00),
+            Self::Error => (0xc4, 0x2b, 0x1c),
+            Self::Success => (0x0f, 0x7b, 0x0f),
+        };
+        rgb(red, green, blue)
+    }
+}
+
+fn scale(value: i32, dpi: u32) -> i32 {
+    value * dpi as i32 / 96
+}
+
+const fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
+    COLORREF(red | green << 8 | blue << 16)
+}
+
+/// Fonts and brushes for one DPI; released when replaced or when the window closes.
+struct Theme {
+    dpi: u32,
+    body: HFONT,
+    heading: HFONT,
+    footer: HBRUSH,
+    rule: HBRUSH,
+}
+
+impl Theme {
+    fn new(dpi: u32) -> Self {
+        let font = |points: i32, weight: i32| unsafe {
+            CreateFontW(
+                -(points * dpi as i32 / 72),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                &HSTRING::from(FONT),
+            )
+        };
+        Self {
+            dpi,
+            body: font(10, FW_NORMAL.0 as i32),
+            heading: font(15, FW_BOLD.0 as i32),
+            footer: unsafe { CreateSolidBrush(rgb(0xf3, 0xf3, 0xf3)) },
+            rule: unsafe { CreateSolidBrush(rgb(0xe5, 0xe5, 0xe5)) },
+        }
+    }
+
+    fn scale(&self, value: i32) -> i32 {
+        scale(value, self.dpi)
+    }
+}
+
+impl Drop for Theme {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.body.into());
+            let _ = DeleteObject(self.heading.into());
+            let _ = DeleteObject(self.footer.into());
+            let _ = DeleteObject(self.rule.into());
+        }
+    }
+}
 
 struct Editor {
     action: HWND,
@@ -50,6 +303,9 @@ struct Editor {
 
 thread_local! {
     static EDITOR: RefCell<Option<Editor>> = const { RefCell::new(None) };
+    static THEME: RefCell<Option<Theme>> = const { RefCell::new(None) };
+    static WARNING_TONE: Cell<Tone> = const { Cell::new(Tone::Normal) };
+    static STATUS_TONE: Cell<Tone> = const { Cell::new(Tone::Normal) };
 }
 
 pub(crate) fn open(owner: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
@@ -58,7 +314,8 @@ pub(crate) fn open(owner: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
         hInstance: instance,
         lpszClassName: CLASS,
         lpfnWndProc: Some(window_proc),
-        hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(16 as _),
+        hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _),
+        hIcon: unsafe { LoadIconW(Some(instance), APP_ICON) }.unwrap_or_default(),
         ..Default::default()
     };
     if unsafe { RegisterClassW(&class) } == 0 {
@@ -67,55 +324,63 @@ pub(crate) fn open(owner: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
             return Err(error);
         }
     }
+    let dpi = DpiContext::enter()?;
+    let work = cursor_work_area()?;
     let window = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("Shortcut settings"),
+            w!("단축키 설정"),
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            490,
-            293,
+            work.left,
+            work.top,
+            1,
+            1,
             Some(owner),
             None,
             Some(instance),
             None,
         )?
     };
-    let result = initialize(window, path, mapping).and_then(|()| pump(window));
+    let result = initialize(window, path, mapping, work);
+    drop(dpi);
+    let result = result.and_then(|()| pump(window));
     EDITOR.set(None);
     if unsafe { IsWindow(Some(window)) }.as_bool() {
         let _ = unsafe { DestroyWindow(window) };
     }
+    THEME.set(None);
     result
 }
 
-fn initialize(window: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
+fn cursor_work_area() -> Result<RECT> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point)? };
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let screen = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    if !unsafe { GetMonitorInfoW(screen, &mut monitor) }.as_bool() {
+        return Err(Error::from_thread());
+    }
+    Ok(monitor.rcWork)
+}
+
+fn initialize(window: HWND, path: PathBuf, mapping: Mapping, work: RECT) -> Result<()> {
     let saved = read_settings_file(&path, |path| File::open(path))?.map(|(bytes, _)| bytes);
     let stored = saved.as_deref().map(parse_mapping).transpose();
     let (mapping, error) = match stored {
         Ok(stored) => (stored.unwrap_or(mapping), None),
         Err(error) => (mapping, Some(error)),
     };
-    child(
-        window,
-        w!("STATIC"),
-        w!("Action"),
-        [16, 16, 115, 22],
-        0,
-        WINDOW_STYLE(0),
-    )?;
-    let action = child(
-        window,
-        w!("COMBOBOX"),
-        w!(""),
-        [132, 12, 321, 240],
-        ACTION,
-        WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-    )?;
-    for item in ActionId::ALL {
-        let label = HSTRING::from(item.label());
+    for item in &CONTROLS {
+        child(window, item)?;
+    }
+    let item = |id| unsafe { GetDlgItem(Some(window), id as i32) };
+    let action = item(ACTION)?;
+    for entry in ActionId::ALL {
+        let label = HSTRING::from(entry.label());
         if unsafe {
             SendMessageW(
                 action,
@@ -131,103 +396,56 @@ fn initialize(window: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
     }
     let initial = ActionId::ALL
         .iter()
-        .position(|item| *item == ActionId::DocumentInformation)
+        .position(|entry| *entry == ActionId::DocumentInformation)
         .expect("information is in the action catalog");
     unsafe { SendMessageW(action, CB_SETCURSEL, Some(WPARAM(initial)), None) };
-    child(
-        window,
-        w!("STATIC"),
-        w!("Shortcut (Alt+A–Z)"),
-        [16, 53, 115, 22],
-        0,
-        WINDOW_STYLE(0),
-    )?;
-    let binding = child(
-        window,
-        w!("EDIT"),
-        w!(""),
-        [132, 49, 155, 25],
-        BINDING,
-        WS_TABSTOP,
-    )?;
-    let enabled = child(
-        window,
-        w!("BUTTON"),
-        w!("Enabled"),
-        [305, 49, 150, 24],
-        107,
-        WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-    )?;
-    let warning = child(
-        window,
-        w!("STATIC"),
-        w!(""),
-        [16, 83, 435, 36],
-        0,
-        WINDOW_STYLE(0),
-    )?;
-    child(
-        window,
-        w!("STATIC"),
-        w!(
-            "Apply before selecting another action. Apply, Reset and Import rewrite shortcuts.toml."
-        ),
-        [16, 119, 435, 38],
-        0,
-        WINDOW_STYLE(0),
-    )?;
-    for (id, label, x) in [
-        (APPLY, w!("Apply"), 16),
-        (RESET, w!("Reset"), 105),
-        (IMPORT, w!("Import"), 194),
-        (EXPORT, w!("Export"), 283),
-        (CLOSE, w!("Close"), 372),
-    ] {
-        child(
+    let dpi = unsafe { GetDpiForWindow(window) };
+    layout(window, dpi)?;
+    let mut frame = RECT {
+        right: scale(WIDTH, dpi),
+        bottom: scale(HEIGHT, dpi),
+        ..Default::default()
+    };
+    unsafe {
+        AdjustWindowRectExForDpi(
+            &mut frame,
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            false,
+            WINDOW_EX_STYLE(0),
+            dpi,
+        )?;
+        let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+        SetWindowPos(
             window,
-            w!("BUTTON"),
-            label,
-            [x, 157, 78, 28],
-            id,
-            WS_TABSTOP,
+            None,
+            work.left + (work.right - work.left - width).max(0) / 2,
+            work.top + (work.bottom - work.top - height).max(0) / 2,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
         )?;
     }
-    let status = child(
-        window,
-        w!("STATIC"),
-        w!(""),
-        [16, 193, 438, 59],
-        108,
-        WINDOW_STYLE(0),
-    )?;
     let editor = Editor {
         action,
-        binding,
-        enabled,
-        warning,
-        status,
+        binding: item(BINDING)?,
+        enabled: item(ENABLED)?,
+        warning: item(WARNING)?,
+        status: item(STATUS)?,
         path,
         saved,
         mapping,
     };
     editor.display()?;
     if let Some(error) = error {
-        editor.set_status(&invalid_source(error).to_string());
+        editor.set_status(&invalid_source(error).to_string(), Tone::Error);
     }
     EDITOR.set(Some(editor));
     let _ = unsafe { ShowWindow(window, SW_SHOW) };
     Ok(())
 }
 
-fn child(
-    parent: HWND,
-    class: PCWSTR,
-    text: PCWSTR,
-    [x, y, width, height]: [i32; 4],
-    id: usize,
-    style: WINDOW_STYLE,
-) -> Result<HWND> {
-    let style_ex = if id == BINDING {
+fn child(parent: HWND, item: &Control) -> Result<HWND> {
+    let style_ex = if item.id == BINDING {
         WS_EX_CLIENTEDGE
     } else {
         WINDOW_EX_STYLE(0)
@@ -235,19 +453,51 @@ fn child(
     unsafe {
         CreateWindowExW(
             style_ex,
-            class,
-            text,
-            WS_CHILD | WS_VISIBLE | style,
-            x,
-            y,
-            width,
-            height,
+            item.class,
+            item.text,
+            WS_CHILD | WS_VISIBLE | item.style,
+            0,
+            0,
+            0,
+            0,
             Some(parent),
-            Some(HMENU(id as _)),
+            Some(HMENU(item.id as _)),
             None,
             None,
         )
     }
+}
+
+fn layout(window: HWND, dpi: u32) -> Result<()> {
+    let theme = Theme::new(dpi);
+    for item in &CONTROLS {
+        let control = unsafe { GetDlgItem(Some(window), item.id as i32)? };
+        let font = if item.id == HEADING {
+            theme.heading
+        } else {
+            theme.body
+        };
+        let [x, y, width, height] = item.bounds.map(|value| theme.scale(value));
+        unsafe {
+            SendMessageW(
+                control,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+            SetWindowPos(
+                control,
+                None,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+        }
+    }
+    THEME.set(Some(theme));
+    Ok(())
 }
 
 fn pump(window: HWND) -> Result<()> {
@@ -269,6 +519,43 @@ fn pump(window: HWND) -> Result<()> {
     Ok(())
 }
 
+fn paint_footer(window: HWND) {
+    let mut paint = PAINTSTRUCT::default();
+    let dc = unsafe { BeginPaint(window, &mut paint) };
+    THEME.with_borrow(|theme| {
+        let mut client = RECT::default();
+        if let Some(theme) = theme
+            && unsafe { GetClientRect(window, &mut client) }.is_ok()
+        {
+            let top = client.bottom - theme.scale(FOOTER);
+            let rule = RECT {
+                top,
+                bottom: top + theme.scale(1).max(1),
+                ..client
+            };
+            unsafe {
+                FillRect(dc, &RECT { top, ..client }, theme.footer);
+                FillRect(dc, &rule, theme.rule);
+            }
+        }
+    });
+    let _ = unsafe { EndPaint(window, &paint) };
+}
+
+fn color_static(dc: HDC, control: HWND) -> LRESULT {
+    let tone = match unsafe { GetDlgCtrlID(control) } as usize {
+        SUBTITLE | HINT | NOTE => Tone::Muted,
+        WARNING => WARNING_TONE.get(),
+        STATUS => STATUS_TONE.get(),
+        _ => Tone::Normal,
+    };
+    unsafe {
+        SetTextColor(dc, tone.color());
+        SetBkMode(dc, TRANSPARENT);
+        LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
+    }
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     msg: u32,
@@ -276,6 +563,35 @@ unsafe extern "system" fn window_proc(
     long: LPARAM,
 ) -> LRESULT {
     let command = word.0 & 0xffff;
+    match msg {
+        WM_PAINT => {
+            paint_footer(window);
+            return LRESULT(0);
+        }
+        WM_CTLCOLORSTATIC => return color_static(HDC(word.0 as _), HWND(long.0 as _)),
+        WM_CTLCOLORBTN => {
+            if let Some(brush) = THEME.with_borrow(|theme| theme.as_ref().map(|t| t.footer)) {
+                return LRESULT(brush.0 as isize);
+            }
+        }
+        WM_DPICHANGED => {
+            let suggested = unsafe { *(long.0 as *const RECT) };
+            let _ = layout(window, command as u32);
+            let _ = unsafe {
+                SetWindowPos(
+                    window,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            return LRESULT(0);
+        }
+        _ => {}
+    }
     if msg == WM_CLOSE || (msg == WM_COMMAND && command == CLOSE) {
         let _ = unsafe { DestroyWindow(window) };
         return LRESULT(0);
@@ -283,22 +599,22 @@ unsafe extern "system" fn window_proc(
     if msg == WM_COMMAND && command == ACTION && word.0 >> 16 == CBN_SELCHANGE as usize {
         EDITOR.with_borrow(|slot| {
             if let Some(editor) = slot {
-                let result = editor.display();
-                editor.set_status(
-                    &result
-                        .err()
-                        .map_or_else(String::new, |error| error.to_string()),
-                );
+                match editor.display() {
+                    Ok(()) => editor.set_status("", Tone::Normal),
+                    Err(error) => editor.set_status(&error.to_string(), Tone::Error),
+                }
             }
         });
         return LRESULT(0);
     }
     if msg == WM_COMMAND && matches!(command, APPLY | RESET | IMPORT | EXPORT) {
-        let result = apply_command(window, command);
-        let text = result.unwrap_or_else(|error| error.to_string());
+        let (text, tone) = match apply_command(window, command) {
+            Ok(text) => (text, Tone::Success),
+            Err(error) => (error.to_string(), Tone::Error),
+        };
         EDITOR.with_borrow(|slot| {
             if let Some(editor) = slot {
-                editor.set_status(&text);
+                editor.set_status(&text, tone);
             }
         });
         return LRESULT(0);
@@ -315,7 +631,8 @@ impl Editor {
             .unwrap_or(ActionId::DocumentInformation)
     }
 
-    fn set_status(&self, text: &str) {
+    fn set_status(&self, text: &str, tone: Tone) {
+        STATUS_TONE.set(tone);
         let _ = unsafe { SetWindowTextW(self.status, &HSTRING::from(text)) };
     }
 
@@ -323,9 +640,11 @@ impl Editor {
         let action = self.selected();
         let binding = self.mapping.binding(action);
         let warning = if action.may_take_effect_immediately() {
-            w!("Unverified action. The command may take effect immediately when invoked.")
+            WARNING_TONE.set(Tone::Caution);
+            w!("주의: 확인 창 없이 바로 실행될 수 있는 기능입니다. 단축키를 신중하게 지정하세요.")
         } else {
-            w!("This action opens the document information dialog.")
+            WARNING_TONE.set(Tone::Normal);
+            w!("이 기능은 문서정보 창을 엽니다.")
         };
         unsafe {
             SetWindowTextW(
@@ -382,7 +701,7 @@ impl Editor {
                 self.display().map_err(io::Error::other)?;
             }
             return Err(io::Error::other(
-                "The settings file changed outside this window. Review the latest values before applying.",
+                "설정 파일이 이 창 밖에서 바뀌었습니다. 최신 값을 확인한 뒤 다시 적용하세요.",
             ));
         }
         if !replace_invalid && let Some(Err(error)) = bytes.map(parse_mapping) {
@@ -402,7 +721,7 @@ impl Editor {
         apply_settings(text, mapping.clone());
         self.mapping = mapping;
         self.display().map_err(io::Error::other)?;
-        Ok("Settings applied.".into())
+        Ok("설정을 적용했습니다.".into())
     }
 }
 
@@ -428,12 +747,12 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
             MessageBoxW(
                 Some(window),
                 &HSTRING::from(text),
-                w!("Review imported shortcuts"),
+                w!("가져올 단축키 확인"),
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             )
         } == IDYES;
         if !confirmed {
-            return Ok("Import canceled.".into());
+            return Ok("가져오기를 취소했습니다.".into());
         }
     }
     EDITOR.with_borrow_mut(|slot| {
@@ -446,11 +765,11 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
                     })
                 {
                     return Err(io::Error::other(
-                        "Choose an export file outside the active settings path.",
+                        "현재 설정 파일이 아닌 다른 위치를 선택하세요.",
                     ));
                 }
                 save_mapping(&path, &editor.read()?)?;
-                return Ok("Exported TOML settings.".into());
+                return Ok("설정을 TOML 파일로 내보냈습니다.".into());
             }
             (IMPORT, _) => imported.expect("accepted import"),
             (RESET, _) => Mapping::default(),
@@ -462,18 +781,18 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
 
 fn import_preview(current: &Mapping, imported: &Mapping) -> String {
     let changes = current.changes(imported);
-    let mut text = String::from("Replace all shortcut settings with this TOML file?\n\n");
+    let mut text = String::from("이 TOML 파일의 내용으로 모든 단축키 설정을 바꿀까요?\n\n");
     if changes.is_empty() {
-        text.push_str("The imported file matches the current settings.");
+        text.push_str("가져올 파일이 현재 설정과 같습니다.");
         return text;
     }
-    text.push_str("Changes (current → imported):");
+    text.push_str("바뀌는 항목 (현재 → 가져올 값):");
     let (armed, other): (Vec<_>, Vec<_>) = changes
         .into_iter()
         .partition(|change| change.arms_immediate_action());
     for (heading, group) in [
-        ("May take effect immediately in HANDY:", armed),
-        ("Other changes:", other),
+        ("HANDY에서 바로 실행될 수 있는 기능:", armed),
+        ("그 밖의 변경:", other),
     ] {
         if group.is_empty() {
             continue;
@@ -494,9 +813,9 @@ fn import_preview(current: &Mapping, imported: &Mapping) -> String {
 
 fn describe(binding: Binding) -> String {
     match binding.key {
-        None => "no shortcut".into(),
+        None => "단축키 없음".into(),
         Some(key) if binding.enabled => String::from(key),
-        Some(key) => format!("{} (disabled)", String::from(key)),
+        Some(key) => format!("{} (사용 안 함)", String::from(key)),
     }
 }
 
@@ -507,7 +826,9 @@ fn load_mapping(path: &Path) -> io::Result<Mapping> {
 fn invalid_source(error: io::Error) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        format!("Invalid settings file. Repair it, Reset or Import. {error}"),
+        format!(
+            "설정 파일이 올바르지 않습니다. 파일을 고치거나 [초기화] 또는 [가져오기]를 사용하세요. {error}"
+        ),
     )
 }
 
@@ -541,9 +862,9 @@ fn prepare_mapping(
     mapping: &Mapping,
 ) -> io::Result<(String, tempfile::NamedTempFile)> {
     let text = toml::to_string(mapping).map_err(io::Error::other)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing settings directory"))?;
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "설정 폴더를 찾을 수 없습니다.")
+    })?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(text.as_bytes())?;
     temporary.as_file().sync_all()?;
@@ -560,7 +881,7 @@ fn pick_toml(owner: HWND, save: bool) -> io::Result<Option<PathBuf>> {
     let mut prompt = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
-        lpstrFilter: w!("TOML settings\0*.toml\0"),
+        lpstrFilter: w!("TOML 설정 파일\0*.toml\0"),
         nFilterIndex: 1,
         lpstrFile: PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as u32,
@@ -579,9 +900,7 @@ fn pick_toml(owner: HWND, save: bool) -> io::Result<Option<PathBuf>> {
         return if unsafe { CommDlgExtendedError().0 } == 0 {
             Ok(None)
         } else {
-            Err(io::Error::other(
-                "The Windows TOML file picker could not open.",
-            ))
+            Err(io::Error::other("파일 선택 창을 열 수 없습니다."))
         };
     }
     let end = file
@@ -595,7 +914,7 @@ fn pick_toml(owner: HWND, save: bool) -> io::Result<Option<PathBuf>> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Choose a .toml settings file.",
+            ".toml 설정 파일을 선택하세요.",
         ));
     }
     Ok(Some(path))
@@ -620,7 +939,7 @@ mod tests {
             load_mapping(&invalid)
                 .unwrap_err()
                 .to_string()
-                .contains("Alt+Letter")
+                .contains("Alt+영문자")
         );
         assert_eq!(load_mapping(&saved).unwrap(), mapping);
     }
@@ -643,15 +962,15 @@ mod tests {
         assert_eq!(
             import_preview(&current, &imported),
             concat!(
-                "Replace all shortcut settings with this TOML file?\n\n",
-                "Changes (current → imported):\n\n",
-                "May take effect immediately in HANDY:\n",
-                "승인: no shortcut → Alt+A\n\n",
-                "Other changes:\n",
-                "인쇄: Alt+P → no shortcut\n",
-                "접수: no shortcut → Alt+R (disabled)",
+                "이 TOML 파일의 내용으로 모든 단축키 설정을 바꿀까요?\n\n",
+                "바뀌는 항목 (현재 → 가져올 값):\n\n",
+                "HANDY에서 바로 실행될 수 있는 기능:\n",
+                "승인: 단축키 없음 → Alt+A\n\n",
+                "그 밖의 변경:\n",
+                "인쇄: Alt+P → 단축키 없음\n",
+                "접수: 단축키 없음 → Alt+R (사용 안 함)",
             )
         );
-        assert!(import_preview(&current, &current).ends_with("matches the current settings."));
+        assert!(import_preview(&current, &current).ends_with("현재 설정과 같습니다."));
     }
 }

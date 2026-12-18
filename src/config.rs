@@ -36,12 +36,16 @@ impl TryFrom<String> for AltLetter {
     type Error = &'static str;
 
     fn try_from(raw: String) -> Result<Self, Self::Error> {
-        let (modifier, key) = raw.split_once('+').ok_or("Expected Alt+Letter")?;
+        let (modifier, key) = raw
+            .split_once('+')
+            .ok_or("Alt+영문자 형식으로 입력하세요.")?;
         match key.as_bytes() {
             [letter] if modifier.eq_ignore_ascii_case("Alt") && letter.is_ascii_alphabetic() => {
                 Ok(Self(letter.to_ascii_uppercase()))
             }
-            _ => Err("Expected Alt+Letter; system shortcuts and non-letter keys are reserved"),
+            _ => Err(
+                "Alt+영문자 형식으로 입력하세요. 시스템 단축키와 영문자가 아닌 키는 쓸 수 없습니다.",
+            ),
         }
     }
 }
@@ -162,7 +166,7 @@ impl Mapping {
                     },
                 )]),
             }),
-            _ => Err("Use an [actions] table or the original document_information setting.".into()),
+            _ => Err("[actions] 표나 이전 document_information 설정 중 하나를 사용하세요.".into()),
         }
     }
 
@@ -172,7 +176,7 @@ impl Mapping {
             if let Some(key) = binding.key {
                 if let Some(other) = assigned[key.index()].replace(action) {
                     return Err(format!(
-                        "{} is assigned to both {} and {}.",
+                        "{} 단축키가 '{}'와 '{}'에 함께 지정되어 있습니다.",
                         String::from(key),
                         other.label(),
                         action.label()
@@ -180,7 +184,7 @@ impl Mapping {
                 }
             } else if binding.enabled {
                 return Err(format!(
-                    "{} needs an Alt+Letter shortcut to be enabled.",
+                    "'{}' 기능을 사용하려면 Alt+영문자 단축키를 지정하세요.",
                     action.label()
                 ));
             }
