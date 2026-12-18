@@ -61,13 +61,11 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    /// The key that invokes the action, when the action is armed.
     pub(crate) fn active_key(self) -> Option<AltLetter> {
         self.key.filter(|_| self.enabled)
     }
 }
 
-/// One action whose binding differs between the current and an imported mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Change {
     pub(crate) action: ActionId,
@@ -76,7 +74,6 @@ pub(crate) struct Change {
 }
 
 impl Change {
-    /// Whether the import arms or rebinds a command that may act as soon as it is invoked.
     pub(crate) fn arms_immediate_action(self) -> bool {
         let imported = self.imported.active_key();
         self.action.may_take_effect_immediately()
@@ -138,7 +135,6 @@ impl Mapping {
         active
     }
 
-    /// Actions whose binding the import changes, newly armed immediate commands first.
     pub(crate) fn changes(&self, imported: &Self) -> Vec<Change> {
         let mut changes: Vec<_> = ActionId::ALL
             .iter()

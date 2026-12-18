@@ -424,7 +424,6 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
         let current =
             EDITOR.with_borrow(|slot| slot.as_ref().expect("open editor").mapping.clone());
         let text = import_preview(&current, mapping);
-        // Canceling returns before commit; commit stops if the file changed during this prompt.
         let confirmed = unsafe {
             MessageBoxW(
                 Some(window),
