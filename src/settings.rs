@@ -468,7 +468,6 @@ fn child(parent: HWND, item: &Control) -> Result<HWND> {
     }
 }
 
-/// Scales the fonts and every control for `dpi`, then releases the previous fonts.
 fn layout(window: HWND, dpi: u32) -> Result<()> {
     let theme = Theme::new(dpi);
     for item in &CONTROLS {
