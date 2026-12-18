@@ -421,12 +421,10 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
         None
     };
     if let Some(mapping) = &imported {
-        let shortcuts = immediate_shortcuts(mapping);
-        let mut text = String::from("Replace all shortcut settings with this TOML file?");
-        if !shortcuts.is_empty() {
-            text.push_str("\n\nThese enabled shortcuts may take effect immediately in HANDY:\n\n");
-            text.push_str(&shortcuts.join("\n"));
-        }
+        let current =
+            EDITOR.with_borrow(|slot| slot.as_ref().expect("open editor").mapping.clone());
+        let text = import_preview(&current, mapping);
+        // Canceling returns before commit; commit stops if the file changed during this prompt.
         let confirmed = unsafe {
             MessageBoxW(
                 Some(window),
@@ -463,17 +461,44 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
     })
 }
 
-fn immediate_shortcuts(imported: &Mapping) -> Vec<String> {
-    ActionId::ALL
-        .iter()
-        .filter_map(|&action| {
-            let binding = imported.binding(action);
-            let key = binding
-                .key
-                .filter(|_| binding.enabled && action.may_take_effect_immediately())?;
-            Some(format!("{} ({})", action.label(), String::from(key)))
-        })
-        .collect()
+fn import_preview(current: &Mapping, imported: &Mapping) -> String {
+    let changes = current.changes(imported);
+    let mut text = String::from("Replace all shortcut settings with this TOML file?\n\n");
+    if changes.is_empty() {
+        text.push_str("The imported file matches the current settings.");
+        return text;
+    }
+    text.push_str("Changes (current → imported):");
+    let (armed, other): (Vec<_>, Vec<_>) = changes
+        .into_iter()
+        .partition(|change| change.arms_immediate_action());
+    for (heading, group) in [
+        ("May take effect immediately in HANDY:", armed),
+        ("Other changes:", other),
+    ] {
+        if group.is_empty() {
+            continue;
+        }
+        text.push_str("\n\n");
+        text.push_str(heading);
+        for change in group {
+            text.push_str(&format!(
+                "\n{}: {} → {}",
+                change.action.label(),
+                describe(change.current),
+                describe(change.imported)
+            ));
+        }
+    }
+    text
+}
+
+fn describe(binding: Binding) -> String {
+    match binding.key {
+        None => "no shortcut".into(),
+        Some(key) if binding.enabled => String::from(key),
+        Some(key) => format!("{} (disabled)", String::from(key)),
+    }
 }
 
 fn load_mapping(path: &Path) -> io::Result<Mapping> {
@@ -599,5 +624,35 @@ mod tests {
                 .contains("Alt+Letter")
         );
         assert_eq!(load_mapping(&saved).unwrap(), mapping);
+    }
+
+    #[test]
+    fn previews_only_changed_shortcuts_with_immediate_commands_first() {
+        let current = Mapping::parse(concat!(
+            "[actions.document_information]\nkey = 'Alt+I'\nenabled = true\n",
+            "[actions.print]\nkey = 'Alt+P'\nenabled = true\n",
+            "[actions.reject]\nkey = 'Alt+J'\n",
+        ))
+        .unwrap();
+        let imported = Mapping::parse(concat!(
+            "[actions.document_information]\nkey = 'Alt+I'\nenabled = true\n",
+            "[actions.reject]\nkey = 'Alt+J'\n",
+            "[actions.approve]\nkey = 'Alt+A'\nenabled = true\n",
+            "[actions.receive]\nkey = 'Alt+R'\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            import_preview(&current, &imported),
+            concat!(
+                "Replace all shortcut settings with this TOML file?\n\n",
+                "Changes (current → imported):\n\n",
+                "May take effect immediately in HANDY:\n",
+                "승인: no shortcut → Alt+A\n\n",
+                "Other changes:\n",
+                "인쇄: Alt+P → no shortcut\n",
+                "접수: no shortcut → Alt+R (disabled)",
+            )
+        );
+        assert!(import_preview(&current, &current).ends_with("matches the current settings."));
     }
 }
