@@ -60,6 +60,28 @@ pub(crate) struct Binding {
     pub(crate) enabled: bool,
 }
 
+impl Binding {
+    pub(crate) fn active_key(self) -> Option<AltLetter> {
+        self.key.filter(|_| self.enabled)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub(crate) action: ActionId,
+    pub(crate) current: Binding,
+    pub(crate) imported: Binding,
+}
+
+impl Change {
+    pub(crate) fn arms_immediate_action(self) -> bool {
+        let imported = self.imported.active_key();
+        self.action.may_take_effect_immediately()
+            && imported.is_some()
+            && imported != self.current.active_key()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Mapping {
     actions: BTreeMap<ActionId, Binding>,
@@ -106,11 +128,25 @@ impl Mapping {
     pub(crate) fn active(&self) -> [Option<ActionId>; 26] {
         let mut active = [None; 26];
         for (&action, binding) in &self.actions {
-            if let Some(key) = binding.key.filter(|_| binding.enabled) {
+            if let Some(key) = binding.active_key() {
                 active[key.index()] = Some(action);
             }
         }
         active
+    }
+
+    pub(crate) fn changes(&self, imported: &Self) -> Vec<Change> {
+        let mut changes: Vec<_> = ActionId::ALL
+            .iter()
+            .map(|&action| Change {
+                action,
+                current: self.binding(action),
+                imported: imported.binding(action),
+            })
+            .filter(|change| change.current != change.imported)
+            .collect();
+        changes.sort_by_key(|change| !change.arms_immediate_action());
+        changes
     }
 
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
@@ -224,5 +260,54 @@ mod tests {
                 .active(),
             [None; 26],
         );
+    }
+
+    #[test]
+    fn lists_only_changed_actions_with_newly_armed_immediate_commands_first() {
+        let current = Mapping::parse(concat!(
+            "[actions.document_information]\nkey = 'Alt+I'\nenabled = true\n",
+            "[actions.print]\nkey = 'Alt+P'\nenabled = true\n",
+            "[actions.receive]\nkey = 'Alt+R'\n",
+        ))
+        .unwrap();
+        let imported = Mapping::parse(concat!(
+            "[actions.document_information]\nkey = 'Alt+I'\nenabled = true\n",
+            "[actions.receive]\nkey = 'Alt+R'\nenabled = true\n",
+            "[actions.approve]\nkey = 'Alt+A'\nenabled = true\n",
+        ))
+        .unwrap();
+        let key = |letter: &str| Some(AltLetter::try_from(format!("Alt+{letter}")).unwrap());
+        let armed = |letter| Binding {
+            key: key(letter),
+            enabled: true,
+        };
+        assert_eq!(
+            current.changes(&imported),
+            [
+                Change {
+                    action: ActionId::Approve,
+                    current: Binding::default(),
+                    imported: armed("A"),
+                },
+                Change {
+                    action: ActionId::Receive,
+                    current: Binding {
+                        key: key("R"),
+                        enabled: false,
+                    },
+                    imported: armed("R"),
+                },
+                Change {
+                    action: ActionId::Print,
+                    current: armed("P"),
+                    imported: Binding::default(),
+                },
+            ]
+        );
+        assert!(imported.changes(&imported).is_empty());
+
+        let moved = Mapping::parse("[actions.receive]\nkey = 'Alt+E'\nenabled = true").unwrap();
+        assert!(imported.changes(&moved)[0].arms_immediate_action());
+        assert!(!moved.changes(&Mapping::parse("[actions]").unwrap())[0].arms_immediate_action());
     }
 }
