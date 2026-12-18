@@ -15,8 +15,9 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POI
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOW, CreateFontW,
     CreateSolidBrush, DEFAULT_CHARSET, DeleteObject, EndPaint, FW_BOLD, FW_NORMAL, FillRect,
-    GetMonitorInfoW, GetSysColorBrush, HBRUSH, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SetBkMode, SetTextColor, TRANSPARENT,
+    GetMonitorInfoW, GetSysColorBrush, HBRUSH, HDC, HFONT, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -28,10 +29,10 @@ use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CBN_SELCHANGE, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetDlgCtrlID, GetDlgItem, GetMessageW,
-    GetWindowTextW, HMENU, IDYES, IsDialogMessageW, IsWindow, LoadIconW, MB_DEFBUTTON2,
-    MB_ICONWARNING, MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassW, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
+    DispatchMessageW, ES_MULTILINE, ES_READONLY, GetClientRect, GetCursorPos, GetDlgCtrlID,
+    GetDlgItem, GetMessageW, GetWindowTextW, HMENU, IDYES, IsDialogMessageW, IsWindow, LoadIconW,
+    MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassW,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
     WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD,
     WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
@@ -58,7 +59,7 @@ const NOTE: usize = 116;
 
 // Layout in 96-DPI pixels; scaled by the window's monitor DPI.
 const WIDTH: i32 = 520;
-const HEIGHT: i32 = 388;
+const HEIGHT: i32 = 472;
 const FOOTER: i32 = 64;
 const FONT: &str = "맑은 고딕";
 const SS_CENTERIMAGE: WINDOW_STYLE = WINDOW_STYLE(0x200);
@@ -164,10 +165,10 @@ const CONTROLS: [Control; 16] = [
     ),
     control(
         STATUS,
-        w!("STATIC"),
+        w!("EDIT"),
         w!(""),
-        [24, 280, 472, 40],
-        WINDOW_STYLE(0),
+        [24, 280, 472, 124],
+        WINDOW_STYLE(WS_TABSTOP.0 | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_READONLY as u32),
     ),
     control(
         IMPORT,
@@ -356,11 +357,14 @@ pub(crate) fn open(owner: HWND, path: PathBuf, mapping: Mapping) -> Result<()> {
 fn cursor_work_area() -> Result<RECT> {
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point)? };
+    work_area(unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn work_area(screen: HMONITOR) -> Result<RECT> {
     let mut monitor = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    let screen = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
     if !unsafe { GetMonitorInfoW(screen, &mut monitor) }.as_bool() {
         return Err(Error::from_thread());
     }
@@ -400,31 +404,7 @@ fn initialize(window: HWND, path: PathBuf, mapping: Mapping, work: RECT) -> Resu
         .expect("information is in the action catalog");
     unsafe { SendMessageW(action, CB_SETCURSEL, Some(WPARAM(initial)), None) };
     let dpi = unsafe { GetDpiForWindow(window) };
-    layout(window, dpi)?;
-    let mut frame = RECT {
-        right: scale(WIDTH, dpi),
-        bottom: scale(HEIGHT, dpi),
-        ..Default::default()
-    };
-    unsafe {
-        AdjustWindowRectExForDpi(
-            &mut frame,
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            false,
-            WINDOW_EX_STYLE(0),
-            dpi,
-        )?;
-        let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
-        SetWindowPos(
-            window,
-            None,
-            work.left + (work.right - work.left - width).max(0) / 2,
-            work.top + (work.bottom - work.top - height).max(0) / 2,
-            width,
-            height,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )?;
-    }
+    layout(window, dpi, work, None)?;
     let editor = Editor {
         action,
         binding: item(BINDING)?,
@@ -468,8 +448,55 @@ fn child(parent: HWND, item: &Control) -> Result<HWND> {
     }
 }
 
-fn layout(window: HWND, dpi: u32) -> Result<()> {
-    let theme = Theme::new(dpi);
+fn fitted_dpi(dpi: u32, width: i32, height: i32) -> u32 {
+    (dpi as i32)
+        .min(width * 96 / WIDTH)
+        .min(height * 96 / HEIGHT)
+        .max(1) as u32
+}
+
+fn layout(window: HWND, dpi: u32, work: RECT, suggested: Option<RECT>) -> Result<()> {
+    // Windows draws the frame at monitor DPI even when the content needs to shrink.
+    let mut frame = RECT::default();
+    unsafe {
+        AdjustWindowRectExForDpi(
+            &mut frame,
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            false,
+            WINDOW_EX_STYLE(0),
+            dpi,
+        )?;
+    }
+    let border = frame.right - frame.left;
+    let caption = frame.bottom - frame.top;
+    let available_width = work.right - work.left - border;
+    let available_height = work.bottom - work.top - caption;
+    let theme = Theme::new(fitted_dpi(dpi, available_width, available_height));
+    let width = theme.scale(WIDTH) + border;
+    let height = theme.scale(HEIGHT) + caption;
+    let left = (work.right - width).max(work.left);
+    let top = (work.bottom - height).max(work.top);
+    let (x, y) = match suggested {
+        Some(rect) => (
+            rect.left.clamp(work.left, left),
+            rect.top.clamp(work.top, top),
+        ),
+        None => (
+            work.left + (left - work.left) / 2,
+            work.top + (top - work.top) / 2,
+        ),
+    };
+    unsafe {
+        SetWindowPos(
+            window,
+            None,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
     for item in &CONTROLS {
         let control = unsafe { GetDlgItem(Some(window), item.id as i32)? };
         let font = if item.id == HEADING {
@@ -576,18 +603,10 @@ unsafe extern "system" fn window_proc(
         }
         WM_DPICHANGED => {
             let suggested = unsafe { *(long.0 as *const RECT) };
-            let _ = layout(window, command as u32);
-            let _ = unsafe {
-                SetWindowPos(
-                    window,
-                    None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            };
+            let screen = unsafe { MonitorFromRect(&suggested, MONITOR_DEFAULTTONEAREST) };
+            if let Ok(work) = work_area(screen) {
+                let _ = layout(window, command as u32, work, Some(suggested));
+            }
             return LRESULT(0);
         }
         _ => {}
@@ -633,6 +652,7 @@ impl Editor {
 
     fn set_status(&self, text: &str, tone: Tone) {
         STATUS_TONE.set(tone);
+        let text = text.lines().collect::<Vec<_>>().join("\r\n");
         let _ = unsafe { SetWindowTextW(self.status, &HSTRING::from(text)) };
     }
 
@@ -827,7 +847,8 @@ fn invalid_source(error: io::Error) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!(
-            "설정 파일이 올바르지 않습니다. 파일을 고치거나 [초기화] 또는 [가져오기]를 사용하세요. {error}"
+            "{}\n파일을 고치거나 [초기화] 또는 [가져오기]를 사용하세요.",
+            error.to_string().trim_end()
         ),
     )
 }
@@ -923,6 +944,25 @@ fn pick_toml(owner: HWND, save: bool) -> io::Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_precedes_recovery() {
+        let error = parse_mapping(b"document_information = 'Alt+F4'").unwrap_err();
+        let text = invalid_source(error).to_string();
+        let advice = text.find("[초기화]").unwrap();
+        assert!(text[..advice].contains("Alt+영문자"), "{text}");
+        assert!(text[..advice].contains("line 1, column"), "{text}");
+    }
+
+    #[test]
+    fn settings_fit_work_area() {
+        let client_height = 640 - 60;
+        let dpi = fitted_dpi(192, 1280 - 12, client_height);
+        assert_eq!(fitted_dpi(192, 2000, 1200), 192);
+        assert!(scale(WIDTH, fitted_dpi(192, 800, 1200)) <= 800);
+        assert!(scale(HEIGHT, dpi) <= client_height);
+        assert!(scale(BUTTON_TOP + 32, dpi) <= client_height);
+    }
 
     #[test]
     fn replaces_valid_settings_atomically_and_reports_malformed_imports() {
