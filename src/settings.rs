@@ -800,11 +800,7 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
         let editor = slot.as_mut().expect("open editor");
         let mapping = match (command, path) {
             (EXPORT, Some(path)) => {
-                if path == editor.path
-                    || std::fs::canonicalize(&path).is_ok_and(|target| {
-                        std::fs::canonicalize(&editor.path).is_ok_and(|active| target == active)
-                    })
-                {
+                if is_active_settings_file(&path, &editor.path) {
                     return Err(io::Error::other(
                         "현재 설정 파일이 아닌 다른 위치를 선택하세요.",
                     ));
@@ -818,6 +814,25 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
         };
         editor.commit(mapping, command != APPLY)
     })
+}
+
+fn is_active_settings_file(path: &Path, active: &Path) -> bool {
+    let same_path = |a: &Path, b: &Path| {
+        a == b
+            || a.canonicalize()
+                .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+    };
+    if same_path(path, active) {
+        return true;
+    }
+    // A missing file has no canonical path, but its directory still does.
+    path.file_name()
+        .zip(active.file_name())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && path
+            .parent()
+            .zip(active.parent())
+            .is_some_and(|(a, b)| same_path(a, b))
 }
 
 fn applied_mapping() -> Mapping {
@@ -1003,6 +1018,37 @@ fn pick_toml(owner: HWND, save: bool) -> io::Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_destination_protects_missing_settings() {
+        let folder = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let active = folder.path().join("shortcuts.toml");
+        let variant = folder.path().join("Shortcuts.TOML");
+        assert!(is_active_settings_file(&variant, &active));
+        assert!(is_active_settings_file(&active, &active));
+        assert!(!is_active_settings_file(
+            &other.path().join("shortcuts.toml"),
+            &active
+        ));
+        assert!(!is_active_settings_file(
+            &folder.path().join("backup.toml"),
+            &active
+        ));
+
+        let nested = folder.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert!(is_active_settings_file(
+            &nested.join("../Shortcuts.toml"),
+            &active
+        ));
+
+        std::fs::write(&active, "[actions]").unwrap();
+        assert!(is_active_settings_file(
+            &nested.join("../shortcuts.toml"),
+            &active
+        ));
+    }
 
     #[test]
     fn diagnostic_precedes_recovery() {
