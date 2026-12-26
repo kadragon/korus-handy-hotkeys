@@ -457,14 +457,10 @@ fn open_settings(hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn applied_mapping() -> Mapping {
+pub(crate) fn last_valid_mapping() -> Option<Mapping> {
     TRAY.with_borrow(|slot| {
         let tray = slot.as_ref().expect("open tray");
-        if tray.has_valid_mapping {
-            tray.mapping.clone()
-        } else {
-            Mapping::empty()
-        }
+        tray.has_valid_mapping.then(|| tray.mapping.clone())
     })
 }
 

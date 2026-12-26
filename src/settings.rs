@@ -2,7 +2,7 @@ use crate::{
     ActionId,
     config::{AltLetter, Binding, Mapping},
     tips::DpiContext,
-    tray::{APP_ICON, applied_mapping, apply_settings},
+    tray::{APP_ICON, apply_settings, last_valid_mapping},
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -721,13 +721,15 @@ impl Editor {
                 .open(path)
         })?;
         let bytes = current.as_ref().map(|(bytes, _)| bytes.as_slice());
-        if bytes != self.saved.as_deref() {
-            let stored = bytes.map(parse_mapping).transpose().map_err(invalid_source);
+        if let Some(stored) = source_change(
+            self.saved.as_deref(),
+            bytes,
+            &self.mapping,
+            last_valid_mapping,
+        ) {
             self.saved = current.map(|(bytes, _)| bytes);
-            if let Some(mapping) = stored? {
-                self.mapping = mapping;
-                self.display().map_err(io::Error::other)?;
-            }
+            self.mapping = stored?;
+            self.display().map_err(io::Error::other)?;
             return Err(io::Error::other(
                 "설정 파일이 이 창 밖에서 바뀌었습니다. 최신 값을 확인한 뒤 다시 적용하세요.",
             ));
@@ -818,6 +820,10 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
     })
 }
 
+fn applied_mapping() -> Mapping {
+    last_valid_mapping().unwrap_or_else(Mapping::empty)
+}
+
 fn confirm_import(
     imported: &Mapping,
     applied: impl Fn() -> Mapping,
@@ -878,6 +884,22 @@ fn describe(binding: Binding) -> String {
 
 fn load_mapping(path: &Path) -> io::Result<Mapping> {
     parse_mapping(&std::fs::read(path)?)
+}
+
+fn source_change(
+    saved: Option<&[u8]>,
+    current: Option<&[u8]>,
+    editing: &Mapping,
+    last_valid: impl FnOnce() -> Option<Mapping>,
+) -> Option<io::Result<Mapping>> {
+    match current {
+        Some(bytes) => (saved != current).then(|| parse_mapping(bytes).map_err(invalid_source)),
+        None => {
+            // Match the editor defaults if the tray has never loaded valid settings.
+            let last = last_valid().unwrap_or_default();
+            (saved.is_some() || editing != &last).then_some(Ok(last))
+        }
+    }
 }
 
 fn invalid_source(error: io::Error) -> io::Error {
@@ -1019,6 +1041,58 @@ mod tests {
                 .contains("Alt+영문자")
         );
         assert_eq!(load_mapping(&saved).unwrap(), mapping);
+    }
+
+    #[test]
+    fn missing_at_open_preserves_defaults_until_the_first_valid_load() {
+        assert!(source_change(None, None, &Mapping::default(), || None).is_none());
+        let disabled = || Some(Mapping::empty());
+        assert!(source_change(None, None, &Mapping::default(), disabled).is_some());
+    }
+
+    #[test]
+    fn deletion_retry_keeps_unrelated_shortcuts_disabled() {
+        let saved = b"[actions.approve]\nkey='Alt+A'\nenabled=true";
+        let editing = parse_mapping(saved).unwrap();
+        let applied =
+            || Some(Mapping::parse("[actions.print]\nkey='Alt+P'\nenabled=true").unwrap());
+        let mut refreshed = source_change(Some(saved), None, &editing, applied)
+            .unwrap()
+            .unwrap();
+        assert!(source_change(None, None, &refreshed, applied).is_none());
+        refreshed
+            .replace(
+                ActionId::DocumentInformation,
+                Mapping::default().binding(ActionId::DocumentInformation),
+            )
+            .unwrap();
+        assert_eq!(refreshed.active()[0], None);
+        assert_eq!(refreshed.active()[15], Some(ActionId::Print));
+        assert_eq!(
+            source_change(None, None, &editing, applied)
+                .unwrap()
+                .unwrap(),
+            applied().unwrap()
+        );
+    }
+
+    #[test]
+    fn source_conflicts_still_use_the_existing_file() {
+        let editing = Mapping::default();
+        let valid = b"[actions]";
+        let applied = || panic!("existing file takes precedence");
+        assert_eq!(
+            source_change(None, Some(valid), &editing, applied)
+                .unwrap()
+                .unwrap(),
+            Mapping::empty()
+        );
+        assert!(source_change(Some(valid), Some(valid), &editing, applied).is_none());
+        assert!(
+            source_change(Some(valid), Some(b"invalid"), &editing, applied)
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[test]
