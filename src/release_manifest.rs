@@ -99,8 +99,21 @@ impl ReleaseManifest {
 }
 
 fn digest(installer: impl Read, limit: u64) -> io::Result<(u64, String)> {
+    let mut installer = installer.take(limit + 1);
     let mut digest = Sha256::new();
-    let bytes = io::copy(&mut installer.take(limit + 1), &mut digest)?;
+    let mut bytes = 0;
+    let mut buffer = [0; 8192];
+    loop {
+        match installer.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                digest.update(&buffer[..read]);
+                bytes += read as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
     Ok((bytes, hex::encode(digest.finalize())))
 }
 
