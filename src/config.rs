@@ -114,6 +114,13 @@ impl Default for Mapping {
 }
 
 impl Mapping {
+    #[cfg(windows)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            actions: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn binding(&self, action: ActionId) -> Binding {
         self.actions.get(&action).copied().unwrap_or_default()
     }

@@ -2,7 +2,7 @@ use crate::{
     ActionId,
     config::{AltLetter, Binding, Mapping},
     tips::DpiContext,
-    tray::{APP_ICON, apply_settings},
+    tray::{APP_ICON, applied_mapping, apply_settings},
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -713,8 +713,7 @@ impl Editor {
         Ok(mapping)
     }
 
-    fn commit(&mut self, mapping: Mapping, replace_invalid: bool) -> io::Result<String> {
-        let (text, temporary) = prepare_mapping(&self.path, &mapping)?;
+    fn check_source(&mut self, replace_invalid: bool) -> io::Result<bool> {
         let current = read_settings_file(&self.path, |path| {
             OpenOptions::new()
                 .read(true)
@@ -739,6 +738,12 @@ impl Editor {
         let destination_existed = current.is_some();
         // MoveFileEx cannot replace this open destination even with delete sharing.
         drop(current);
+        Ok(destination_existed)
+    }
+
+    fn commit(&mut self, mapping: Mapping, replace_invalid: bool) -> io::Result<String> {
+        let (text, temporary) = prepare_mapping(&self.path, &mapping)?;
+        let destination_existed = self.check_source(replace_invalid)?;
         if destination_existed {
             temporary.persist(&self.path).map_err(|error| error.error)?;
         } else {
@@ -769,19 +774,24 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
         None
     };
     if let Some(mapping) = &imported {
-        let current =
-            EDITOR.with_borrow(|slot| slot.as_ref().expect("open editor").mapping.clone());
-        let text = import_preview(&current, mapping);
-        let confirmed = unsafe {
+        let confirmed = confirm_import(mapping, applied_mapping, |text| unsafe {
             MessageBoxW(
                 Some(window),
                 &HSTRING::from(text),
                 w!("가져올 단축키 확인"),
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-            )
-        } == IDYES;
-        if !confirmed {
-            return Ok("가져오기를 취소했습니다.".into());
+            ) == IDYES
+        });
+        match confirmed {
+            Ok(true) => {}
+            Ok(false) => return Ok("가져오기를 취소했습니다.".into()),
+            Err(error) => {
+                // Refresh the editor snapshot now so the next import can succeed.
+                EDITOR.with_borrow_mut(|slot| {
+                    slot.as_mut().expect("open editor").check_source(true)
+                })?;
+                return Err(error);
+            }
         }
     }
     EDITOR.with_borrow_mut(|slot| {
@@ -806,6 +816,24 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
         };
         editor.commit(mapping, command != APPLY)
     })
+}
+
+fn confirm_import(
+    imported: &Mapping,
+    applied: impl Fn() -> Mapping,
+    confirm: impl FnOnce(&str) -> bool,
+) -> io::Result<bool> {
+    let current = applied();
+    if !confirm(&import_preview(&current, imported)) {
+        return Ok(false);
+    }
+    // The modal message loop can run the tray's settings reload timer.
+    if applied() != current {
+        return Err(io::Error::other(
+            "확인하는 동안 단축키 설정이 바뀌었습니다. 다시 가져오세요.",
+        ));
+    }
+    Ok(true)
 }
 
 fn import_preview(current: &Mapping, imported: &Mapping) -> String {
@@ -991,6 +1019,24 @@ mod tests {
                 .contains("Alt+영문자")
         );
         assert_eq!(load_mapping(&saved).unwrap(), mapping);
+    }
+
+    #[test]
+    fn confirmation_uses_applied_shortcuts_and_rejects_changes_during_the_prompt() {
+        let imported = Mapping::parse("[actions.approve]\nkey='Alt+A'\nenabled=true").unwrap();
+        let applied = RefCell::new(Mapping::empty());
+        let current = || applied.borrow().clone();
+        let cancelled = confirm_import(&imported, current, |text| {
+            assert!(text.contains("승인: 단축키 없음 → Alt+A"), "{text}");
+            false
+        });
+        assert!(!cancelled.unwrap());
+        assert!(confirm_import(&imported, current, |_| true).unwrap());
+        let changed = confirm_import(&imported, current, |_| {
+            applied.replace(Mapping::default());
+            true
+        });
+        assert!(changed.is_err());
     }
 
     #[test]

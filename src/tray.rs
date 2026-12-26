@@ -330,9 +330,7 @@ impl Tray {
             lines.push("일시 중지됨".into());
         }
         if self.config_error {
-            lines.push(
-                "설정 파일이 올바르지 않습니다. 마지막으로 정상이던 설정을 계속 사용합니다.".into(),
-            );
+            lines.push(config_error_text(self.has_valid_mapping).into());
         }
         if self.has_valid_mapping {
             for &action in ActionId::ALL {
@@ -360,6 +358,14 @@ impl Tray {
             lines.push("지정된 단축키가 없습니다.".into());
         }
         format!("{}\n\n{}", lines.join("\n"), self.config_file.display())
+    }
+}
+
+fn config_error_text(has_valid_mapping: bool) -> &'static str {
+    if has_valid_mapping {
+        "설정 파일이 올바르지 않습니다. 마지막으로 정상이던 설정을 계속 사용합니다."
+    } else {
+        "설정 파일을 불러올 수 없어 단축키를 사용할 수 없습니다."
     }
 }
 
@@ -449,6 +455,17 @@ fn open_settings(hwnd: HWND) -> Result<()> {
         settings::open(hwnd, path, mapping)?;
     }
     Ok(())
+}
+
+pub(crate) fn applied_mapping() -> Mapping {
+    TRAY.with_borrow(|slot| {
+        let tray = slot.as_ref().expect("open tray");
+        if tray.has_valid_mapping {
+            tray.mapping.clone()
+        } else {
+            Mapping::empty()
+        }
+    })
 }
 
 pub(crate) fn apply_settings(text: String, mapping: Mapping) {
@@ -588,6 +605,12 @@ fn write_login_entry(key: &RegKey, enabled: bool, executable: &Path) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_startup_has_no_previous_shortcuts() {
+        assert!(config_error_text(false).contains("단축키를 사용할 수 없습니다"));
+        assert!(config_error_text(true).contains("계속 사용합니다"));
+    }
 
     #[test]
     fn system_shutdown_and_window_close_cannot_keep_tray_exit_intent() {
