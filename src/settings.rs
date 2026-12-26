@@ -721,13 +721,12 @@ impl Editor {
                 .open(path)
         })?;
         let bytes = current.as_ref().map(|(bytes, _)| bytes.as_slice());
-        if bytes != self.saved.as_deref() {
-            let stored = bytes.map(parse_mapping).transpose().map_err(invalid_source);
+        if let Some(stored) =
+            source_change(self.saved.as_deref(), bytes, &self.mapping, applied_mapping)
+        {
             self.saved = current.map(|(bytes, _)| bytes);
-            if let Some(mapping) = stored? {
-                self.mapping = mapping;
-                self.display().map_err(io::Error::other)?;
-            }
+            self.mapping = stored?;
+            self.display().map_err(io::Error::other)?;
             return Err(io::Error::other(
                 "설정 파일이 이 창 밖에서 바뀌었습니다. 최신 값을 확인한 뒤 다시 적용하세요.",
             ));
@@ -880,6 +879,22 @@ fn load_mapping(path: &Path) -> io::Result<Mapping> {
     parse_mapping(&std::fs::read(path)?)
 }
 
+fn source_change(
+    saved: Option<&[u8]>,
+    current: Option<&[u8]>,
+    editing: &Mapping,
+    applied: impl FnOnce() -> Mapping,
+) -> Option<io::Result<Mapping>> {
+    match current {
+        Some(bytes) => (saved != current).then(|| parse_mapping(bytes).map_err(invalid_source)),
+        None => {
+            // The tray retains its last valid mapping when the file disappears.
+            let last = applied();
+            (saved.is_some() || editing != &last).then_some(Ok(last))
+        }
+    }
+}
+
 fn invalid_source(error: io::Error) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -1019,6 +1034,50 @@ mod tests {
                 .contains("Alt+영문자")
         );
         assert_eq!(load_mapping(&saved).unwrap(), mapping);
+    }
+
+    #[test]
+    fn deletion_retry_keeps_unrelated_shortcuts_disabled() {
+        let saved = b"[actions.approve]\nkey='Alt+A'\nenabled=true";
+        let editing = parse_mapping(saved).unwrap();
+        let applied = || Mapping::parse("[actions.print]\nkey='Alt+P'\nenabled=true").unwrap();
+        let mut refreshed = source_change(Some(saved), None, &editing, applied)
+            .unwrap()
+            .unwrap();
+        assert!(source_change(None, None, &refreshed, applied).is_none());
+        refreshed
+            .replace(
+                ActionId::DocumentInformation,
+                Mapping::default().binding(ActionId::DocumentInformation),
+            )
+            .unwrap();
+        assert_eq!(refreshed.active()[0], None);
+        assert_eq!(refreshed.active()[15], Some(ActionId::Print));
+        assert_eq!(
+            source_change(None, None, &editing, applied)
+                .unwrap()
+                .unwrap(),
+            applied()
+        );
+    }
+
+    #[test]
+    fn source_conflicts_still_use_the_existing_file() {
+        let editing = Mapping::default();
+        let valid = b"[actions]";
+        let applied = || panic!("existing file takes precedence");
+        assert_eq!(
+            source_change(None, Some(valid), &editing, applied)
+                .unwrap()
+                .unwrap(),
+            Mapping::empty()
+        );
+        assert!(source_change(Some(valid), Some(valid), &editing, applied).is_none());
+        assert!(
+            source_change(Some(valid), Some(b"invalid"), &editing, applied)
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[test]
