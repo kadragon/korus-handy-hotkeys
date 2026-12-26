@@ -2,7 +2,7 @@ use crate::{
     ActionId,
     config::{AltLetter, Binding, Mapping},
     tips::DpiContext,
-    tray::{APP_ICON, applied_mapping, apply_settings},
+    tray::{APP_ICON, apply_settings, last_valid_mapping},
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -721,9 +721,12 @@ impl Editor {
                 .open(path)
         })?;
         let bytes = current.as_ref().map(|(bytes, _)| bytes.as_slice());
-        if let Some(stored) =
-            source_change(self.saved.as_deref(), bytes, &self.mapping, applied_mapping)
-        {
+        if let Some(stored) = source_change(
+            self.saved.as_deref(),
+            bytes,
+            &self.mapping,
+            last_valid_mapping,
+        ) {
             self.saved = current.map(|(bytes, _)| bytes);
             self.mapping = stored?;
             self.display().map_err(io::Error::other)?;
@@ -817,6 +820,10 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
     })
 }
 
+fn applied_mapping() -> Mapping {
+    last_valid_mapping().unwrap_or_else(Mapping::empty)
+}
+
 fn confirm_import(
     imported: &Mapping,
     applied: impl Fn() -> Mapping,
@@ -883,13 +890,13 @@ fn source_change(
     saved: Option<&[u8]>,
     current: Option<&[u8]>,
     editing: &Mapping,
-    applied: impl FnOnce() -> Mapping,
+    last_valid: impl FnOnce() -> Option<Mapping>,
 ) -> Option<io::Result<Mapping>> {
     match current {
         Some(bytes) => (saved != current).then(|| parse_mapping(bytes).map_err(invalid_source)),
         None => {
-            // The tray retains its last valid mapping when the file disappears.
-            let last = applied();
+            // Match the editor defaults if the tray has never loaded valid settings.
+            let last = last_valid().unwrap_or_default();
             (saved.is_some() || editing != &last).then_some(Ok(last))
         }
     }
@@ -1037,10 +1044,18 @@ mod tests {
     }
 
     #[test]
+    fn missing_at_open_preserves_defaults_until_the_first_valid_load() {
+        assert!(source_change(None, None, &Mapping::default(), || None).is_none());
+        let disabled = || Some(Mapping::empty());
+        assert!(source_change(None, None, &Mapping::default(), disabled).is_some());
+    }
+
+    #[test]
     fn deletion_retry_keeps_unrelated_shortcuts_disabled() {
         let saved = b"[actions.approve]\nkey='Alt+A'\nenabled=true";
         let editing = parse_mapping(saved).unwrap();
-        let applied = || Mapping::parse("[actions.print]\nkey='Alt+P'\nenabled=true").unwrap();
+        let applied =
+            || Some(Mapping::parse("[actions.print]\nkey='Alt+P'\nenabled=true").unwrap());
         let mut refreshed = source_change(Some(saved), None, &editing, applied)
             .unwrap()
             .unwrap();
@@ -1057,7 +1072,7 @@ mod tests {
             source_change(None, None, &editing, applied)
                 .unwrap()
                 .unwrap(),
-            applied()
+            applied().unwrap()
         );
     }
 
