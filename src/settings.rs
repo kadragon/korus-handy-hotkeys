@@ -713,8 +713,7 @@ impl Editor {
         Ok(mapping)
     }
 
-    fn commit(&mut self, mapping: Mapping, replace_invalid: bool) -> io::Result<String> {
-        let (text, temporary) = prepare_mapping(&self.path, &mapping)?;
+    fn check_source(&mut self, replace_invalid: bool) -> io::Result<bool> {
         let current = read_settings_file(&self.path, |path| {
             OpenOptions::new()
                 .read(true)
@@ -739,6 +738,12 @@ impl Editor {
         let destination_existed = current.is_some();
         // MoveFileEx cannot replace this open destination even with delete sharing.
         drop(current);
+        Ok(destination_existed)
+    }
+
+    fn commit(&mut self, mapping: Mapping, replace_invalid: bool) -> io::Result<String> {
+        let (text, temporary) = prepare_mapping(&self.path, &mapping)?;
+        let destination_existed = self.check_source(replace_invalid)?;
         if destination_existed {
             temporary.persist(&self.path).map_err(|error| error.error)?;
         } else {
@@ -768,17 +773,26 @@ fn apply_command(window: HWND, command: usize) -> io::Result<String> {
     } else {
         None
     };
-    if let Some(mapping) = &imported
-        && !confirm_import(mapping, applied_mapping, |text| unsafe {
+    if let Some(mapping) = &imported {
+        let confirmed = confirm_import(mapping, applied_mapping, |text| unsafe {
             MessageBoxW(
                 Some(window),
                 &HSTRING::from(text),
                 w!("가져올 단축키 확인"),
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             ) == IDYES
-        })?
-    {
-        return Ok("가져오기를 취소했습니다.".into());
+        });
+        match confirmed {
+            Ok(true) => {}
+            Ok(false) => return Ok("가져오기를 취소했습니다.".into()),
+            Err(error) => {
+                // Refresh the editor snapshot now so the next import can succeed.
+                EDITOR.with_borrow_mut(|slot| {
+                    slot.as_mut().expect("open editor").check_source(true)
+                })?;
+                return Err(error);
+            }
+        }
     }
     EDITOR.with_borrow_mut(|slot| {
         let editor = slot.as_mut().expect("open editor");
