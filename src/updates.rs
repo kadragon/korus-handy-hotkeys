@@ -169,14 +169,14 @@ impl Updates {
         if state.checking {
             return;
         }
-        let cached_manifest = state.ready.as_ref().map(|ready| ready.manifest.clone());
+        let cached = state.ready.as_ref().map(StagedUpdate::cache_entry);
         state.begin();
         drop(state);
         let worker_state = Arc::clone(&self.state);
         if std::thread::Builder::new()
             .name("handy-update".into())
             .spawn(move || {
-                let result = request_update(&config, cached_manifest.as_deref());
+                let result = request_update(&config, cached);
                 if let Ok(mut state) = worker_state.lock() {
                     state.finish(result);
                 }
@@ -275,6 +275,12 @@ struct StagedUpdate {
     installer: NamedTempFile,
 }
 
+impl StagedUpdate {
+    fn cache_entry(&self) -> (Vec<u8>, PathBuf) {
+        (self.manifest.clone(), self.installer.path().to_owned())
+    }
+}
+
 #[derive(Deserialize)]
 struct LatestRelease {
     tag_name: String,
@@ -282,7 +288,10 @@ struct LatestRelease {
     prerelease: bool,
 }
 
-fn request_update(config: &Config, cached_manifest: Option<&[u8]>) -> CheckResult<ReleaseCheck> {
+fn request_update(
+    config: &Config,
+    cached: Option<(Vec<u8>, PathBuf)>,
+) -> CheckResult<ReleaseCheck> {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
         .build();
@@ -314,7 +323,7 @@ fn request_update(config: &Config, cached_manifest: Option<&[u8]>) -> CheckResul
         response.into_body().into_reader(),
         MAX_RELEASE_JSON,
     )?)?;
-    stage_release(config, cached_manifest, latest, |tag, asset| {
+    stage_release(config, cached, latest, |tag, asset| {
         download_asset(&agent, format!("{ASSETS}/{tag}/{asset}"))
     })
 }
@@ -360,7 +369,7 @@ fn is_release_download(uri: &Uri) -> bool {
 
 fn stage_release(
     config: &Config,
-    cached_manifest: Option<&[u8]>,
+    cached: Option<(Vec<u8>, PathBuf)>,
     latest: LatestRelease,
     fetch: impl Fn(&str, &str) -> CheckResult<Box<dyn Read>>,
 ) -> CheckResult<ReleaseCheck> {
@@ -386,7 +395,11 @@ fn stage_release(
     if verified.version() != &version {
         return Err("Signed version does not match the release tag".into());
     }
-    if cached_manifest == Some(&manifest) {
+    if let Some((previous, path)) = cached
+        && previous == manifest
+        && let Ok(installer) = File::open(path)
+        && verified.verify_installer(installer).is_ok()
+    {
         return Ok(ReleaseCheck::Unchanged);
     }
     fs::create_dir_all(&config.directory)?;
@@ -594,6 +607,37 @@ mod tests {
     }
 
     #[test]
+    fn daily_check_restores_a_truncated_installer_for_the_same_release() {
+        let fixture = Fixture::new();
+        let bytes = b"synthetic package";
+        let ready = fixture
+            .stage("v1.1.0", Version::new(1, 1, 0), bytes, bytes)
+            .unwrap()
+            .unwrap();
+        ready.installer.as_file().set_len(0).unwrap();
+
+        let check = stage_release(
+            &fixture.config,
+            Some(ready.cache_entry()),
+            release("v1.1.0"),
+            |_, asset| {
+                let data = match asset {
+                    MANIFEST_NAME => ready.manifest.clone(),
+                    SIGNATURE_NAME => ready.signature.clone(),
+                    INSTALLER_NAME => bytes.to_vec(),
+                    _ => panic!("unexpected asset"),
+                };
+                Ok(Box::new(Cursor::new(data)))
+            },
+        )
+        .unwrap();
+        let ReleaseCheck::Staged(replacement) = check else {
+            panic!("expected a fresh installer");
+        };
+        assert_eq!(fs::read(replacement.installer.path()).unwrap(), bytes);
+    }
+
+    #[test]
     fn a_released_package_can_be_retained_but_a_withdrawn_package_is_discarded() {
         let fixture = Fixture::new();
         let bytes = b"synthetic package";
@@ -613,7 +657,7 @@ mod tests {
         assert!(state.take_on_exit(ExitReason::TrayExit).is_none());
         let check = stage_release(
             &fixture.config,
-            Some(&manifest),
+            state.ready.as_ref().map(StagedUpdate::cache_entry),
             release("v1.1.0"),
             |_, asset| {
                 let bytes = match asset {
@@ -628,7 +672,7 @@ mod tests {
         assert!(staged_path.exists());
         let check = stage_release(
             &fixture.config,
-            Some(&manifest),
+            state.ready.as_ref().map(StagedUpdate::cache_entry),
             release("v1.0.0"),
             |_, _| panic!("withdrawn package must not be requested"),
         );
