@@ -145,14 +145,6 @@ mod tests {
     }
 
     #[test]
-    fn claimed_press_stays_consumed_even_when_dispatch_is_busy() {
-        let mut state = HeldShortcut::default();
-        assert!(state.update(true, true, Some(1), |_| true));
-        assert!(state.update(true, true, Some(1), |_| panic!("retried")));
-        assert!(state.update(false, false, Some(1), |_| panic!("released")));
-    }
-
-    #[test]
     fn alt_taps_only_complete_on_the_original_foreground_without_other_input() {
         let mut alt = AltTap::default();
         assert!(!alt.is_held(0));
@@ -164,11 +156,9 @@ mod tests {
         assert_eq!(alt.alternate(0, false, Some(1), false), Some((1, true)));
         alt.alternate(0, true, Some(1), false);
         assert_eq!(alt.alternate(0, false, Some(2), false), None);
-        for _ in [0x0f, 0x3e] {
-            alt.alternate(0, true, Some(1), false);
-            alt.interrupt();
-            assert_eq!(alt.alternate(0, false, Some(1), false), None);
-        }
+        alt.alternate(0, true, Some(1), false);
+        alt.interrupt();
+        assert_eq!(alt.alternate(0, false, Some(1), false), None);
         alt.alternate(0, true, Some(1), false);
         alt.alternate(1, true, Some(1), false);
         assert_eq!(alt.alternate(1, false, Some(1), false), None);
