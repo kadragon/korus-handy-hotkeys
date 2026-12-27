@@ -699,6 +699,12 @@ mod tests {
         );
         assert!(choose_work(&scene(true), print, false, false, focused).is_none());
 
+        let unlisted = AltLetter::from_scan(0x13, false).unwrap();
+        assert!(choose_work(&scene(true), unlisted, true, false, focused).is_none());
+        let stale = scene(true);
+        stale.lock().unwrap().tips.as_mut().unwrap().checked_at -= Duration::from_secs(2);
+        assert!(choose_work(&stale, print, true, false, focused).is_none());
+
         let shared = scene(true);
         assert!(matches!(choose_work(&shared, print, true, false, focused),
             Some(KeyRoute::Invoke(Work::Select(9, key, _))) if key == print));
@@ -707,17 +713,13 @@ mod tests {
             matches!(choose_work(&scene(true), information, true, true, focused),
             Some(KeyRoute::Invoke(Work::Select(9, key, _))) if key == information)
         );
+        let direct = Mutex::new(Bindings {
+            actions: mapping.active(),
+            ..Default::default()
+        });
+        assert!(choose_work(&direct, information, false, true, focused).is_none());
         assert!(matches!(
-            choose_work(
-                &Mutex::new(Bindings {
-                    actions: mapping.active(),
-                    ..Default::default()
-                }),
-                information,
-                true,
-                true,
-                focused
-            ),
+            choose_work(&direct, information, true, true, focused),
             Some(KeyRoute::Invoke(Work::Direct(
                 ActionId::DocumentInformation,
                 _,

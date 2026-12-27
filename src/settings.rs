@@ -1100,6 +1100,13 @@ mod tests {
     fn deletion_retry_keeps_unrelated_shortcuts_disabled() {
         let saved = b"[actions.approve]\nkey='Alt+A'\nenabled=true";
         let editing = parse_mapping(saved).unwrap();
+        // Deletion must interrupt the save even if the tray still has the same shortcuts.
+        assert_eq!(
+            source_change(Some(saved), None, &editing, || Some(editing.clone()))
+                .unwrap()
+                .unwrap(),
+            editing
+        );
         let applied =
             || Some(Mapping::parse("[actions.print]\nkey='Alt+P'\nenabled=true").unwrap());
         let mut refreshed = source_change(Some(saved), None, &editing, applied)
@@ -1164,6 +1171,7 @@ mod tests {
         let current = Mapping::parse(concat!(
             "[actions.document_information]\nkey = 'Alt+I'\nenabled = true\n",
             "[actions.print]\nkey = 'Alt+P'\nenabled = true\n",
+            "[actions.recall]\nkey = 'Alt+C'\nenabled = true\n",
             "[actions.reject]\nkey = 'Alt+J'\n",
         ))
         .unwrap();
@@ -1172,6 +1180,7 @@ mod tests {
             "[actions.reject]\nkey = 'Alt+J'\n",
             "[actions.approve]\nkey = 'Alt+A'\nenabled = true\n",
             "[actions.receive]\nkey = 'Alt+R'\n",
+            "[actions.recall]\nkey = 'Alt+C'\nenabled = false\n",
         ))
         .unwrap();
         assert_eq!(
@@ -1183,6 +1192,7 @@ mod tests {
                 "승인: 단축키 없음 → Alt+A\n\n",
                 "그 밖의 변경:\n",
                 "인쇄: Alt+P → 단축키 없음\n",
+                "회수: Alt+C → Alt+C (사용 안 함)\n",
                 "접수: 단축키 없음 → Alt+R (사용 안 함)",
             )
         );
