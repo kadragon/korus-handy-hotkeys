@@ -241,6 +241,8 @@ mod tests {
             "",
             "document_information = 'Alt+Tab'",
             "document_information = 'Alt+F4'",
+            "actions.approve = { key = 'Alt+A', enable = true }",
+            "document_information = 'Alt+I'\n[actions.approve]\nkey = 'Alt+A'\nenabled = true",
             "document_information = 'Alt+K'\ndocument_information = 'Alt+I'",
             "[actions.approve]\nenabled = true",
             "[actions.approve]\nkey = 'Alt+I'\n[actions.reject]\nkey = 'alt+i'",

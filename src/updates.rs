@@ -551,7 +551,19 @@ mod tests {
     #[test]
     fn older_prerelease_and_offline_checks_leave_existing_state_usable() {
         let fixture = Fixture::new();
-        for latest in [release("v0.9.0"), release("v1.0.0"), release("v2.0.0-rc.1")] {
+        for latest in [
+            release("v0.9.0"),
+            release("v1.0.0"),
+            release("v2.0.0-rc.1"),
+            LatestRelease {
+                draft: true,
+                ..release("v2.0.0")
+            },
+            LatestRelease {
+                prerelease: true,
+                ..release("v2.0.0")
+            },
+        ] {
             let result = stage_release(&fixture.config, None, latest, |_, _| {
                 panic!("non-upgrade must not request assets")
             });
@@ -570,6 +582,28 @@ mod tests {
         assert!(state.status().starts_with("업데이트를 확인하는 중"));
         state.finish(result);
         assert!(!state.checking);
+        assert!(state.status().contains("완료하지 못했습니다"));
+        assert!(state.take_on_exit(ExitReason::TrayExit).is_none());
+    }
+
+    #[test]
+    fn failed_recheck_clears_the_ready_notice_and_prevents_installation_on_exit() {
+        let fixture = Fixture::new();
+        let bytes = b"synthetic package";
+        let mut state = UpdateState {
+            checking: false,
+            text: "Waiting",
+            ready: fixture
+                .stage("v1.1.0", Version::new(1, 1, 0), bytes, bytes)
+                .unwrap(),
+        };
+        assert!(
+            state
+                .status()
+                .contains("버전 1.1.0 업데이트가 준비되었습니다")
+        );
+        state.begin();
+        state.finish(Err(io::Error::other("synthetic offline").into()));
         assert!(state.status().contains("완료하지 못했습니다"));
         assert!(state.take_on_exit(ExitReason::TrayExit).is_none());
     }

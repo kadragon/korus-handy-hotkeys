@@ -87,6 +87,16 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn physical_letter_rows_match_the_displayed_chords() {
+        for (first_scan, row) in [(0x10, "QWERTYUIOP"), (0x1e, "ASDFGHJKL"), (0x2c, "ZXCVBNM")] {
+            for (offset, letter) in row.chars().enumerate() {
+                let key = AltLetter::from_scan(first_scan + offset as u32, false).unwrap();
+                assert_eq!(String::from(key), format!("Alt+{letter}"));
+            }
+        }
+    }
+
+    #[test]
     fn tab_function_keys_and_extended_keys_are_not_physical_letters() {
         const SCAN_TAB: u32 = 0x0f;
         const SCAN_F4: u32 = 0x3e;
