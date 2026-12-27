@@ -161,7 +161,24 @@ impl Mapping {
     }
 
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
-        let file: FileMapping = toml::from_str(text).map_err(|error| error.to_string())?;
+        // Serde also accepts positional arrays for structs, bypassing named binding fields.
+        let root = toml::de::DeTable::parse(text).map_err(|error| error.to_string())?;
+        if let Some(actions) = root
+            .get_ref()
+            .get("actions")
+            .and_then(|v| v.get_ref().as_table())
+            && let Some((name, _)) = actions.iter().find(|(_, v)| !v.get_ref().is_table())
+        {
+            return Err(format!(
+                "actions.{} 설정은 TOML 표로 입력하세요.",
+                name.get_ref()
+            ));
+        }
+        let file =
+            FileMapping::deserialize(toml::Deserializer::from(root)).map_err(|mut error| {
+                error.set_input(Some(text));
+                error.to_string()
+            })?;
         match (file.actions, file.document_information, file.enabled) {
             (Some(actions), None, None) => Self { actions }.validate(),
             (None, Some(key), enabled) => Ok(Self {
@@ -240,6 +257,19 @@ mod tests {
         assert!(error.contains("Alt+I"));
         assert!(error.contains(ActionId::Approve.label()));
         assert_eq!(mapping, Mapping::default());
+    }
+
+    #[test]
+    fn requires_named_fields_for_action_bindings() {
+        for invalid in [
+            "actions.approve = ['Alt+A', true]",
+            "actions.approve = ['Alt+A', true, { enabled = false }]",
+        ] {
+            let error = Mapping::parse(invalid).unwrap_err();
+            assert!(error.contains("approve"), "{error}");
+        }
+        let inline = Mapping::parse("actions.approve = { key = 'Alt+A', enabled = true }").unwrap();
+        assert_eq!(inline.active()[0], Some(ActionId::Approve));
     }
 
     #[test]
